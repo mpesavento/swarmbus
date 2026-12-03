@@ -507,15 +507,18 @@ async def test_transport_error_preserves_read_inbox_contract(tmp_path):
 @pytest.mark.asyncio
 async def test_send_message_uses_the_existing_runtime_contract():
     proxy = LocalRuntimeProxy("/unused/runtime.sock")
-    proxy._call = AsyncMock()
+    proxy._call = AsyncMock(
+        return_value={"message_id": "message-1", "to": "wren"}
+    )
 
-    await proxy.send_message(
+    result = await proxy.send_message(
         to="wren",
         subject="hello",
         body="world",
         content_type="text/plain",
     )
 
+    assert result == {"message_id": "message-1", "to": "wren"}
     proxy._call.assert_awaited_once_with(
         "send_message",
         {
@@ -526,6 +529,33 @@ async def test_send_message_uses_the_existing_runtime_contract():
             "in_reply_to": None,
         },
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "result",
+    [
+        None,
+        {},
+        {"message_id": "", "to": "wren"},
+        {"message_id": 1, "to": "wren"},
+        {"message_id": "message-1", "to": "finch"},
+    ],
+)
+async def test_send_message_rejects_malformed_result(result):
+    proxy = LocalRuntimeProxy("/unused/runtime.sock")
+    proxy._call = AsyncMock(return_value=result)
+
+    with pytest.raises(
+        LocalRPCProtocolError,
+        match="send_message result must carry message_id and matching to",
+    ):
+        await proxy.send_message(
+            to="wren",
+            subject="hello",
+            body="world",
+            content_type="text/plain",
+        )
 
 
 @pytest.mark.asyncio

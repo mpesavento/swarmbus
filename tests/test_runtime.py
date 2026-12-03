@@ -789,7 +789,7 @@ async def test_send_message_uses_held_connection():
     runtime = _runtime(_FakeStore([]))
     runtime._client = _FakeClient()
 
-    await runtime.send_message(
+    result = await runtime.send_message(
         to="wren",
         subject="hello",
         body="ping",
@@ -798,6 +798,7 @@ async def test_send_message_uses_held_connection():
 
     topic, payload = runtime._client.publish.await_args.args
     message = AgentMessage.from_json(payload)
+    assert result == {"message_id": message.id, "to": "wren"}
     assert topic == "agents/wren/inbox"
     assert message.content_type == "text/markdown"
 

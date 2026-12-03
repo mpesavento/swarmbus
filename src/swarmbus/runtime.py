@@ -783,7 +783,7 @@ class ManagedMCPRuntime:
         body: str,
         content_type: str = "text/plain",
         in_reply_to: str | None = None,
-    ) -> None:
+    ) -> dict[str, str]:
         if self._client is None:
             raise self._transport_unavailable()
         hops = 0
@@ -811,6 +811,7 @@ class ManagedMCPRuntime:
             qos=1,
             retain=False,
         )
+        return {"message_id": message.id, "to": to}
 
     def _transport_unavailable(
         self,
