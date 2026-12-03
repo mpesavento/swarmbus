@@ -620,7 +620,7 @@ async def test_agent_state_mcp_tool_sees_online_agents(
         app = create_mcp_app(runtime)
         for _ in range(20):
             states = await app._tool_fns["agent_state"](action="list")
-            result = {state["agent_id"] for state in states}
+            result = {state["agent_id"] for state in states["items"]}
             if {"one", "two", "observer"}.issubset(result):
                 break
             await asyncio.sleep(0.05)
@@ -646,7 +646,7 @@ async def test_agent_state_mcp_tool_sees_online_agents(
 
         states = await app._tool_fns["agent_state"](action="list")
         assert sorted(
-            state["agent_id"] for state in states
+            state["agent_id"] for state in states["items"]
         ) == await runtime.list_agents()
     finally:
         await runtime.stop()
@@ -1722,7 +1722,11 @@ async def test_mcp_tools_expose_expected_signatures(tmp_path):
         "capabilities",
         "include_offline",
         "lifecycle",
+        "limit",
+        "cursor",
     ]
+    assert state_sig.parameters["limit"].default is None
+    assert state_sig.parameters["cursor"].default is None
 
 
 def _watch_persistent(host, port, agent_id, *extra):

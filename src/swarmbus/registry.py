@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import base64
+import binascii
 import json
 from datetime import datetime, timezone
 from enum import Enum
@@ -12,7 +14,47 @@ from .topics import DEFAULT_TOPICS, TopicMap
 
 MAX_STATUS_LENGTH = 280
 MAX_CAPABILITY_LENGTH = 128
+DEFAULT_STATE_PAGE_SIZE = 50
+MAX_STATE_PAGE_SIZE = 100
+MAX_STATE_PAGE_BYTES = 768 * 1024
 AgentLifecycle = Literal["named", "transient"]
+_STATE_CURSOR_PREFIX = b"swarmbus-state-v1:"
+
+
+def _encode_state_cursor(agent_id: str) -> str:
+    return base64.urlsafe_b64encode(
+        _STATE_CURSOR_PREFIX + agent_id.encode("utf-8")
+    ).decode("ascii").rstrip("=")
+
+
+def _decode_state_cursor(cursor: str) -> str:
+    if not isinstance(cursor, str) or not cursor:
+        raise ValueError("cursor must be a non-empty opaque string")
+    try:
+        padded = cursor + "=" * (-len(cursor) % 4)
+        payload = base64.b64decode(
+            padded,
+            altchars=b"-_",
+            validate=True,
+        )
+        if not payload.startswith(_STATE_CURSOR_PREFIX):
+            raise ValueError
+        agent_id = payload[len(_STATE_CURSOR_PREFIX):].decode("utf-8")
+        return _validate_agent_id(agent_id)
+    except (binascii.Error, UnicodeDecodeError, ValueError) as exc:
+        raise ValueError("invalid agent-state cursor") from exc
+
+
+def _serialized_bytes(value: object) -> int:
+    return len(
+        json.dumps(
+            value,
+            ensure_ascii=False,
+            separators=(",", ":"),
+        ).encode("utf-8")
+    )
+
+
 #: Payload key holding the first-sighting stamp maintenance writes onto a
 #: presence record that has no registry record to age against.
 PRESENCE_FIRST_SEEN_OFFLINE_KEY = "first_seen_offline"
@@ -519,3 +561,55 @@ class RegistryCache:
         if include_offline:
             return states
         return [state for state in states if state["online"]]
+
+    def list_states_page(
+        self,
+        *,
+        include_offline: bool = False,
+        lifecycle: AgentLifecycle | None = None,
+        limit: int = DEFAULT_STATE_PAGE_SIZE,
+        cursor: str | None = None,
+    ) -> dict:
+        if (
+            isinstance(limit, bool)
+            or not isinstance(limit, int)
+            or not 1 <= limit <= MAX_STATE_PAGE_SIZE
+        ):
+            raise ValueError(
+                f"limit must be in 1..{MAX_STATE_PAGE_SIZE}"
+            )
+        after_agent_id = (
+            _decode_state_cursor(cursor) if cursor is not None else None
+        )
+        states = self.list_states(
+            include_offline=include_offline,
+            lifecycle=lifecycle,
+        )
+        if after_agent_id is not None:
+            states = [
+                state
+                for state in states
+                if state["agent_id"] > after_agent_id
+            ]
+
+        items: list[dict] = []
+        serialized_bytes = 2
+        for state in states:
+            added_bytes = _serialized_bytes(state) + (1 if items else 0)
+            if serialized_bytes + added_bytes > MAX_STATE_PAGE_BYTES:
+                break
+            items.append(state)
+            serialized_bytes += added_bytes
+            if len(items) == limit:
+                break
+
+        if states and not items:
+            raise ValueError(
+                "one agent-state row exceeds the serialized page limit"
+            )
+        next_cursor = (
+            _encode_state_cursor(items[-1]["agent_id"])
+            if len(items) < len(states)
+            else None
+        )
+        return {"items": items, "next_cursor": next_cursor}
