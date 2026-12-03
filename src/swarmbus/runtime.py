@@ -23,6 +23,7 @@ from .message import (
     sanitize_field,
 )
 from .registry import (
+    DEFAULT_STATE_PAGE_SIZE,
     AgentLifecycle,
     RegistryCache,
     RegistryRecord,
@@ -38,6 +39,30 @@ _STORE_RETRY_BACKOFF_MAX = 60.0
 _CONNECTION_STABILITY_SECONDS = 30.0
 _REPLAY_SETTLE_SECONDS = 0.1
 _DIRECTORY_SETTLE_SECONDS = 0.1
+MAX_INBOX_MESSAGES = 10
+MAX_INBOX_PAGE_BYTES = 768 * 1024
+
+
+def _bound_inbox_page(messages: list[dict]) -> list[dict]:
+    page: list[dict] = []
+    serialized_bytes = 2
+    for message in messages:
+        added_bytes = len(
+            json.dumps(
+                message,
+                ensure_ascii=False,
+                separators=(",", ":"),
+            ).encode("utf-8")
+        ) + (1 if page else 0)
+        if serialized_bytes + added_bytes > MAX_INBOX_PAGE_BYTES:
+            break
+        page.append(message)
+        serialized_bytes += added_bytes
+    if messages and not page:
+        raise ValueError(
+            "one inbox row exceeds the serialized page limit"
+        )
+    return page
 
 
 class TransportUnavailable(RuntimeError):
@@ -864,8 +889,14 @@ class ManagedMCPRuntime:
         wait_seconds: float = 0.0,
     ) -> list[dict]:
         """Acknowledge a prior batch, then read or wait for pending messages."""
-        if max_messages < 0:
-            raise ValueError("max_messages must be non-negative")
+        if (
+            isinstance(max_messages, bool)
+            or not isinstance(max_messages, int)
+            or not 0 <= max_messages <= MAX_INBOX_MESSAGES
+        ):
+            raise ValueError(
+                f"max_messages must be in 0..{MAX_INBOX_MESSAGES}"
+            )
         if wait_seconds < 0:
             raise ValueError("wait_seconds must be non-negative")
 
@@ -881,12 +912,12 @@ class ManagedMCPRuntime:
 
         messages = await self.store.read(max_messages=max_messages)
         if messages:
-            return messages
+            return _bound_inbox_page(messages)
         if self.connected:
             await self._await_startup_replay()
             messages = await self.store.read(max_messages=max_messages)
             if messages:
-                return messages
+                return _bound_inbox_page(messages)
             if self._state is RuntimeState.STORE_DEGRADED:
                 raise self._transport_unavailable()
             return []
@@ -907,7 +938,7 @@ class ManagedMCPRuntime:
         while True:
             messages = await self.store.read(max_messages=max_messages)
             if messages:
-                return messages
+                return _bound_inbox_page(messages)
             if (
                 not self.connected
                 or self._state is RuntimeState.STORE_DEGRADED
@@ -919,7 +950,7 @@ class ManagedMCPRuntime:
             async with self._inbox_condition:
                 messages = await self.store.read(max_messages=max_messages)
                 if messages:
-                    return messages
+                    return _bound_inbox_page(messages)
                 if (
                     not self.connected
                     or self._state is RuntimeState.STORE_DEGRADED
@@ -964,6 +995,24 @@ class ManagedMCPRuntime:
         return self.registry.list_states(
             include_offline=include_offline,
             lifecycle=lifecycle,
+        )
+
+    async def list_states_page(
+        self,
+        *,
+        include_offline: bool = False,
+        lifecycle: AgentLifecycle | None = None,
+        limit: int = DEFAULT_STATE_PAGE_SIZE,
+        cursor: str | None = None,
+    ) -> dict:
+        if not self.presence:
+            raise self._presence_required("list agent registry state")
+        await self._await_directory_ready()
+        return self.registry.list_states_page(
+            include_offline=include_offline,
+            lifecycle=lifecycle,
+            limit=limit,
+            cursor=cursor,
         )
 
     async def get_state(self, agent_id: str) -> dict:
