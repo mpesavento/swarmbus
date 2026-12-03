@@ -348,7 +348,7 @@ class LocalRuntimeProxy:
         body: str,
         content_type: str,
         in_reply_to: str | None = None,
-    ) -> None:
+    ) -> dict[str, str]:
         params = {
             "to": to,
             "subject": subject,
@@ -356,7 +356,17 @@ class LocalRuntimeProxy:
             "content_type": content_type,
             "in_reply_to": in_reply_to,
         }
-        await self._call("send_message", params)
+        result = await self._call("send_message", params)
+        if (
+            not isinstance(result, dict)
+            or not isinstance(result.get("message_id"), str)
+            or not result["message_id"]
+            or result.get("to") != to
+        ):
+            raise LocalRPCProtocolError(
+                "send_message result must carry message_id and matching to"
+            )
+        return result
 
     async def read_inbox(
         self,
