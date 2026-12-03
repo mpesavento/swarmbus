@@ -17,6 +17,7 @@ from swarmbus.registry import AgentLifecycle, RegistryRecord, presence_payload
 from swarmbus.runtime import (
     AcknowledgementError,
     DirectoryState,
+    MAX_INBOX_PAGE_BYTES,
     ManagedMCPRuntime,
     PresenceRequiredError,
     RuntimeFatalError,
@@ -426,10 +427,31 @@ async def test_read_inbox_ack_only_succeeds_while_disconnected():
 
 
 @pytest.mark.asyncio
+async def test_read_inbox_stops_before_the_serialized_byte_limit():
+    store = _FakeStore([])
+    store.read = AsyncMock(
+        return_value=[
+            {"id": "message-1", "body": "x" * 400_000},
+            {"id": "message-2", "body": "x" * 400_000},
+        ]
+    )
+    runtime = _runtime(store)
+    runtime._client = _FakeClient()
+
+    result = await runtime.read_inbox(max_messages=10)
+
+    assert [item["id"] for item in result] == ["message-1"]
+    assert len(
+        json.dumps(result, separators=(",", ":")).encode("utf-8")
+    ) <= MAX_INBOX_PAGE_BYTES
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("kwargs", "match"),
     [
-        ({"max_messages": -1}, "max_messages"),
+        ({"max_messages": -1}, "0..10"),
+        ({"max_messages": 11}, "0..10"),
         ({"wait_seconds": -1}, "wait_seconds"),
     ],
 )
@@ -789,7 +811,7 @@ async def test_send_message_uses_held_connection():
     runtime = _runtime(_FakeStore([]))
     runtime._client = _FakeClient()
 
-    await runtime.send_message(
+    result = await runtime.send_message(
         to="wren",
         subject="hello",
         body="ping",
@@ -798,6 +820,7 @@ async def test_send_message_uses_held_connection():
 
     topic, payload = runtime._client.publish.await_args.args
     message = AgentMessage.from_json(payload)
+    assert result == {"message_id": message.id, "to": "wren"}
     assert topic == "agents/wren/inbox"
     assert message.content_type == "text/markdown"
 
@@ -1384,6 +1407,7 @@ def test_default_durable_and_presence_stay_accepted():
 _DIRECTORY_OPERATIONS = (
     ("list_agents", lambda runtime: runtime.list_agents()),
     ("list_states", lambda runtime: runtime.list_states()),
+    ("list_states_page", lambda runtime: runtime.list_states_page()),
     ("get_state", lambda runtime: runtime.get_state("wren")),
     (
         "update_state",

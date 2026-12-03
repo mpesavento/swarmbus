@@ -311,6 +311,65 @@ def test_lifecycle_filter_partitions_the_directory():
     ] == ["transient-session"]
 
 
+def test_list_states_page_uses_an_opaque_stable_cursor():
+    cache = RegistryCache(stale_after_seconds=180)
+    for agent_id in ("alpha", "bravo", "charlie"):
+        record = _record(agent_id)
+        cache.update_registry(
+            DEFAULT_TOPICS.registry(agent_id), record.to_json()
+        )
+        cache.update_presence(
+            DEFAULT_TOPICS.presence(agent_id), _presence_payload(agent_id)
+        )
+
+    first = cache.list_states_page(limit=2)
+    second = cache.list_states_page(limit=2, cursor=first["next_cursor"])
+
+    assert [state["agent_id"] for state in first["items"]] == [
+        "alpha",
+        "bravo",
+    ]
+    assert isinstance(first["next_cursor"], str)
+    assert first["next_cursor"] != "bravo"
+    assert [state["agent_id"] for state in second["items"]] == ["charlie"]
+    assert second["next_cursor"] is None
+
+
+@pytest.mark.parametrize("limit", [0, 101])
+def test_list_states_page_rejects_out_of_range_limits(limit):
+    with pytest.raises(ValueError, match="1..100"):
+        RegistryCache(stale_after_seconds=180).list_states_page(limit=limit)
+
+
+def test_list_states_page_rejects_malformed_cursor():
+    with pytest.raises(ValueError, match="cursor"):
+        RegistryCache(stale_after_seconds=180).list_states_page(
+            cursor="not-a-cursor"
+        )
+
+
+def test_list_states_page_stops_before_the_serialized_byte_limit():
+    cache = RegistryCache(stale_after_seconds=180)
+    for agent_id in ("alpha", "bravo"):
+        record = RegistryRecord.model_validate(
+            {
+                **_record(agent_id).model_dump(),
+                "working_set": ["x" * 400_000],
+            }
+        )
+        cache.update_registry(
+            DEFAULT_TOPICS.registry(agent_id), record.to_json()
+        )
+        cache.update_presence(
+            DEFAULT_TOPICS.presence(agent_id), _presence_payload(agent_id)
+        )
+
+    first = cache.list_states_page(limit=2)
+
+    assert [state["agent_id"] for state in first["items"]] == ["alpha"]
+    assert isinstance(first["next_cursor"], str)
+
+
 def test_lifecycle_filter_still_lists_offline_named_agents():
     cache = RegistryCache(stale_after_seconds=180)
     record = _record("healthcheck", age_seconds=181)
