@@ -120,10 +120,22 @@ def topic_address_for_agent(
 def live_session_client_id(
     agent_id: str, topic_address: str | None = None
 ) -> str | None:
-    """MQTT client identifier a non-persistent session must use, or None."""
+    """MQTT client identifier a non-persistent session must use, or None.
+
+    The address's second level alone, never the whole address. Mosquitto 2.1
+    compares a substituted ``%c`` against exactly one topic level and fails if
+    the client id runs past it, so a client id containing ``/`` cannot be
+    matched by any pattern -- its unit tests classify that case alongside ``+``
+    and ``#``. An ACL therefore grants these sessions as ``agents/%u/%c/...``,
+    two whole-level tokens, with ``%u`` the authenticated login.
+
+    ⚠️ The id is only this session's level, so it is unique on the broker only
+    if session names are. Generate them unique across the broker, not merely
+    within a login.
+    """
     address = topic_address_for_agent(agent_id, topic_address)
     if "/" in address:
-        return address
+        return address.split("/", 1)[1]
     return None
 
 

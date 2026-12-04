@@ -864,7 +864,11 @@ def test_only_a_two_level_address_names_a_live_session_client_id():
     assert live_session_client_id("wren") is None
     assert live_session_client_id("flock__wren") is None
     assert live_session_client_id("flock__wren", "flock__wren") is None
-    assert live_session_client_id("flock__wren", "flock/wren") == "flock/wren"
-    assert live_session_client_id("roost__wren", "roost/wren") == "roost/wren"
+    # Mosquitto 2.1 matches %c against one topic level only, so a client id
+    # may never contain the separator.
+    assert live_session_client_id("flock__wren", "flock/wren") == "wren"
+    # Two logins at the same session level therefore share a client id, and
+    # client ids are broker-global. Session names must be globally unique.
+    assert live_session_client_id("roost__wren", "roost/wren") == "wren"
     with pytest.raises(ValueError, match="does not belong"):
         live_session_client_id("wren", "flock/wren")

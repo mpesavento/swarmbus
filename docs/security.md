@@ -169,14 +169,16 @@ topic readwrite agents/broadcast
 
 ### One login, many sessions
 
-The recipe above needs a login for every agent id. That does not work for short-lived sessions with generated ids. Give those sessions one shared login and a two-level topic address instead (`--topic-address`, see [configuration.md](configuration.md#two-level-topic-address)). An agent `flock__wren` at the address `flock/wren` logs in as `flock` and connects with the MQTT client id `flock/wren`. The `%c` substitution therefore expands to its complete topic address and no other session's.
+The recipe above needs a login for every agent id. That does not work for short-lived sessions with generated ids. Give those sessions one shared login and a two-level topic address instead (`--topic-address`, see [configuration.md](configuration.md#two-level-topic-address)). An agent `flock__wren` at the address `flock/wren` logs in as `flock` and connects with the MQTT client id `wren` — the address's second level. `%u` then matches the login and `%c` the session, naming that session's topics and no other's.
+
+⚠️ **Both halves of this are load-bearing, and the second is not in mosquitto's documentation.** A substitution token must occupy a whole topic level in the pattern — that part is documented. A substituted *value* must also stay within a single level: mosquitto 2.1 compares `%c` against one level and fails if the value runs past the separator, and its unit tests classify a slash-bearing client id alongside `+` and `#`. So the client id cannot be the whole `flock/wren` address. Mosquitto 2.0.x expanded the value into a buffer before matching and did accept it, which is why a `%c`-only recipe appears to work on older brokers and silently grants nothing on 2.1.
 
 ```
 # Each session of a login: read its own inbox; publish/read its own
-# presence and registry record. %c is the complete topic address.
-pattern read agents/%c/inbox
-pattern readwrite agents/%c/presence
-pattern write swarmbus/registry/%c
+# presence and registry record. %u is the login, %c the session.
+pattern read agents/%u/%c/inbox
+pattern readwrite agents/%u/%c/presence
+pattern write swarmbus/registry/%u/%c
 
 # One block per shared login: send to any session's inbox and see every
 # session's presence and registry record.
@@ -189,8 +191,8 @@ topic read swarmbus/registry/+/+
 Start each session with `--agent-id <login>__<session>`, `--topic-address <login>/<session>` and `--username <login>`.
 
 - **Not with `--persistent`.** A persistent session's client id is always `swarmbus-<agent-id>`, so `%c` does not match it. The broker drops its presence and registry publishes and delivers it nothing. Give a persistent agent its own login, as in the recipe above.
-- **Client ids are broker-wide.** The complete address avoids collisions between `flock/wren` and `roost/wren`, but two sessions at the same address still disconnect each other even under different logins or roots.
-- **Sessions of one login can impersonate each other.** A client id is whatever the client says it is. A process holding the `flock` login can connect as `flock/wren`, which disconnects the real session and takes over its topics. The ACL keeps cooperating sessions out of each other's way; it does not protect one from another.
+- **Client ids are broker-wide, and the session level alone is not unique.** `flock/wren` and `roost/wren` both connect as `wren`, so they disconnect each other in a reconnect loop with wills firing, even under different logins or roots. Generate session names unique across the broker rather than within a login: a random token does this, a role name like `relay` does not. The level cannot be qualified to fix this — anything but the bare session level stops `%c` matching the topic.
+- **One login's sessions can still impersonate each other.** A client id is whatever the client says it is, so a process holding the `flock` login can connect as `wren`, disconnecting the real session and taking over its topics. The ACL keeps cooperating sessions of one login out of each other's way; it does not protect one from another. What it *does* enforce is the boundary **between** logins: `%u` is authenticated, so `roost` connecting as `wren` reaches `agents/roost/wren/...` and never `flock`'s.
 - **Both layouts on one broker.** For sessions and one-level agents to see and reach each other, add `topic write agents/+/inbox`, `topic read agents/+/presence` and `topic read swarmbus/registry/+` to the shared login's block, and the three `+/+` lines to each one-level agent's block.
 - **Registry maintenance.** Add `topic readwrite agents/+/+/presence` and `topic readwrite swarmbus/registry/+/+` to the `maintenance` block, or `registry-gc` cannot clear a session's records.
 - **With a topic root**, put the root in front of every line, as above.

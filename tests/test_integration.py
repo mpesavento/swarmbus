@@ -888,6 +888,29 @@ async def test_per_session_acl_does_not_admit_a_persistent_session(
 
 
 @pytest.mark.asyncio
+async def test_per_session_acl_keeps_one_login_out_of_anothers_session(
+    mosquitto_acl_broker,
+):
+    """A second login may not take another login's session by client id.
+
+    A client id is only ever what the client claims, so the grant is anchored
+    on the authenticated login: ``agents/%u/%c/...`` puts ``roost`` connecting
+    as ``wren`` on its own topics and never on ``flock``'s.
+    """
+    host, port = mosquitto_acl_broker
+    presence, registry = _address_topics("wren")
+    # An earlier test in this session-scoped broker leaves presence retained.
+    await _clear_retained(host, port, [presence, registry])
+    async with aiomqtt.Client(
+        host, port=port, username="roost", identifier="wren"
+    ) as other_login:
+        await other_login.publish(presence, b"squatted", qos=1, retain=True)
+        await other_login.publish(registry, b"squatted", qos=1, retain=True)
+    retained = await _read_retained(host, port, [presence, registry])
+    assert retained == {}, _describe_retained(retained)
+
+
+@pytest.mark.asyncio
 async def test_registry_gc_collects_a_crashed_two_level_session_on_real_broker(
     mosquitto_broker,
     tmp_path,

@@ -1835,7 +1835,7 @@ def test_two_level_session_names_its_client_id_without_persisting():
     """A broker ACL grants the address by client id."""
     kwargs = _runtime(_FakeStore([]), **SPLIT)._client_kwargs()
 
-    assert kwargs["identifier"] == "flock/wren"
+    assert kwargs["identifier"] == "wren"
     assert kwargs["clean_session"] is True
 
 

@@ -73,14 +73,19 @@ def mosquitto_broker():
 
 
 # The per-session recipe from docs/security.md for a login named `flock`:
-# %u is the login and %c the session's MQTT client id. The first line is for
-# the tests' own clients, which connect without a login.
+# %u is the login and %c the session level of its address, which is the client
+# id a non-persistent session connects with. Both tokens must be whole levels
+# AND their substituted values must each stay within one level -- mosquitto 2.1
+# compares a substituted value against a single level and fails if it runs past
+# the next separator. Anchoring on %u also keeps one login out of another's
+# topics, since a client id is only ever what the client claims. The first line
+# is for the tests' own clients, which connect without a login.
 PER_SESSION_ACL = """\
 topic readwrite #
 
-pattern read agents/%c/inbox
-pattern readwrite agents/%c/presence
-pattern write swarmbus/registry/%c
+pattern read agents/%u/%c/inbox
+pattern readwrite agents/%u/%c/presence
+pattern write swarmbus/registry/%u/%c
 
 user flock
 topic write agents/+/+/inbox

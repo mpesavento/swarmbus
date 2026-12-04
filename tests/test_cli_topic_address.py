@@ -19,6 +19,7 @@ from swarmbus.topics import DEFAULT_TOPICS
 
 AGENT = "flock__wren"
 ADDRESS = "flock/wren"
+SESSION = "wren"
 
 COMMANDS = {
     "mcp-server": ["mcp-server"],
@@ -64,8 +65,8 @@ def _assert_lives_at_the_address(runtime):
     assert runtime._inbox_topic() == DEFAULT_TOPICS.inbox(
         AGENT, topic_address=ADDRESS
     )
-    # The complete address a broker ACL matches with %c.
-    assert runtime._client_kwargs()["identifier"] == ADDRESS
+    # The session level a broker ACL matches with %c, beneath %u for the login.
+    assert runtime._client_kwargs()["identifier"] == SESSION
 
 
 # ---------------------------------------------------------------------------
