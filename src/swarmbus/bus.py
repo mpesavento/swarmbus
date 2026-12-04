@@ -993,11 +993,12 @@ class AgentBus:
         Raises `aiomqtt.MqttError` on broker failure; callers that want the
         graceful empty-list fallback must catch it.
         """
-        online: set[str] = set()
+        presence_by_address: dict[str, tuple[str, bool]] = {}
         async with aiomqtt.Client(
             self.broker, port=self.port, **self._aiomqtt_kwargs()
         ) as client:
-            await client.subscribe(self.topics.any_presence_filter(), qos=0)
+            for presence_filter in self.topics.presence_filters():
+                await client.subscribe(presence_filter, qos=0)
             try:
                 async with asyncio_timeout(collect_window):
                     async for mqtt_msg in client.messages:
@@ -1009,9 +1010,9 @@ class AgentBus:
                             continue
                         # Presence topics, not payload claims, define identity.
                         try:
-                            name = self.topics.presence_agent(
-                                str(mqtt_msg.topic)
-                            )
+                            topic = str(mqtt_msg.topic)
+                            address = self.topics.presence_address(topic)
+                            name = self.topics.presence_agent(topic)
                         except ValueError as exc:
                             logger.warning(
                                 "list_agents: skipping unattributable "
@@ -1029,13 +1030,17 @@ class AgentBus:
                             )
                         # Accept both legacy and registry presence shapes.
                         status = payload.get("state") or payload.get("status")
-                        if status == "online":
-                            online.add(name)
-                        else:
-                            online.discard(name)
+                        presence_by_address[address] = (
+                            name,
+                            status == "online",
+                        )
             except asyncio.TimeoutError:
                 pass
-        return sorted(online)
+        return sorted({
+            name
+            for name, is_online in presence_by_address.values()
+            if is_online
+        })
 
     async def disconnect(self) -> None:
         """Publish offline presence (retained). Call before process exit if
