@@ -1354,8 +1354,9 @@ def doctor(
     deepest hops, holds by reason over the last --window minutes), and the
     Claude Code registration (warns when both the swarmbus plugin and
     scripts/setup-cc-plugin.sh registered swarmbus). Each failure
-    prints a one-line fix hint. Exits 0 if every check is green, 1 if
-    any is red, 2 if the doctor itself couldn't run.
+    prints a one-line fix hint. Exit codes are 0 when there are no failures
+    or unverified checks, 1 when a check fails, 2 when doctor cannot run,
+    and 3 when a check could not be verified.
 
     Use after any `pip install -U`, after tweaking a systemd unit, or
     when something "just stopped working" and you want a fast pass/fail
@@ -1378,7 +1379,7 @@ def doctor(
         sys.exit(2)
 
     results: list[tuple[str, str, str | None]] = []
-    # Each tuple: (label, status, fix_hint). status ∈ {"ok","warn","fail","skip"}
+    # Each tuple: (label, status, fix_hint).
 
     # 1. CLI version
     try:
@@ -1486,47 +1487,43 @@ def doctor(
         exec_start = None
         start_ts = None
 
-    # 4. Library freshness — does the running daemon's start time predate
-    # the on-disk package source? If so, stale in-memory Python is possible.
-    # This is the exact check that would have saved hours on 2026-04-14.
-    try:
-        if main_pid and main_pid != "0":
-            # Compare daemon process start time to the source file mtime.
-            import datetime
-            try:
-                proc_stat = Path(f"/proc/{main_pid}/stat").read_text().split()
-                # Field 22 is start time in clock ticks since boot; convert.
-                boot_ts = float(Path("/proc/uptime").read_text().split()[0])
-                clock_ticks = os.sysconf("SC_CLK_TCK")
-                start_since_boot = float(proc_stat[21]) / clock_ticks
-                now = datetime.datetime.now()
-                proc_started = now - datetime.timedelta(seconds=boot_ts - start_since_boot)
-                source_mtime = datetime.datetime.fromtimestamp(
-                    Path(_ab.__file__).parent.joinpath("message.py").stat().st_mtime
-                )
-                if source_mtime > proc_started:
-                    results.append((
-                        f"daemon library fresh.... STALE — source modified "
-                        f"{source_mtime:%Y-%m-%d %H:%M:%S} > daemon started "
-                        f"{proc_started:%Y-%m-%d %H:%M:%S}",
-                        "fail",
-                        f"systemctl --user restart {unit_name}  "
-                        f"(running daemon holds old code in memory)",
-                    ))
-                else:
-                    results.append((
-                        f"daemon library fresh.... ok (started "
-                        f"{proc_started:%Y-%m-%d %H:%M:%S}, source last "
-                        f"modified {source_mtime:%Y-%m-%d %H:%M:%S})",
-                        "ok", None,
-                    ))
-            except (FileNotFoundError, PermissionError, IndexError) as exc:
-                results.append((f"daemon library fresh.... could not verify ({exc})",
-                                "skip", None))
-        else:
-            results.append(("daemon library fresh.... (no daemon to check)", "skip", None))
-    except Exception as exc:
-        results.append((f"daemon library fresh.... ERROR {exc}", "warn", None))
+    # 4. Library freshness
+    if main_pid and main_pid != "0":
+        import datetime
+
+        try:
+            # Compare daemon process start time to the package source mtime.
+            proc_stat = Path(f"/proc/{main_pid}/stat").read_text().split()
+            # Field 22 is start time in clock ticks since boot; convert.
+            boot_ts = float(Path("/proc/uptime").read_text().split()[0])
+            clock_ticks = os.sysconf("SC_CLK_TCK")
+            start_since_boot = float(proc_stat[21]) / clock_ticks
+            now = datetime.datetime.now()
+            proc_started = now - datetime.timedelta(seconds=boot_ts - start_since_boot)
+            source_mtime = datetime.datetime.fromtimestamp(
+                Path(_ab.__file__).parent.joinpath("message.py").stat().st_mtime
+            )
+            if source_mtime > proc_started:
+                results.append((
+                    f"daemon library fresh.... STALE — source modified "
+                    f"{source_mtime:%Y-%m-%d %H:%M:%S} > daemon started "
+                    f"{proc_started:%Y-%m-%d %H:%M:%S}",
+                    "fail",
+                    f"systemctl --user restart {unit_name}  "
+                    f"(running daemon holds old code in memory)",
+                ))
+            else:
+                results.append((
+                    f"daemon library fresh.... ok (started "
+                    f"{proc_started:%Y-%m-%d %H:%M:%S}, source last "
+                    f"modified {source_mtime:%Y-%m-%d %H:%M:%S})",
+                    "ok", None,
+                ))
+        except Exception as exc:
+            results.append((f"daemon library fresh.... could not verify ({exc})",
+                            "unknown", None))
+    else:
+        results.append(("daemon library fresh.... (no daemon to check)", "skip", None))
 
     # 5. --invoke wired
     if exec_start is not None:
@@ -1661,9 +1658,11 @@ def doctor(
 
     # Render
     click.echo(f"\n[doctor] swarmbus health check for agent-id={agent_id_resolved}\n")
-    icon_char = {"ok": "✓", "warn": "⚠", "fail": "✗", "skip": "·"}
-    color_map = {"ok": "green", "warn": "yellow", "fail": "red", "skip": None}
-    fails = warns = 0
+    icon_char = {"ok": "✓", "warn": "⚠", "fail": "✗", "skip": "·", "unknown": "?"}
+    color_map = {
+        "ok": "green", "warn": "yellow", "fail": "red", "skip": None, "unknown": "yellow",
+    }
+    fails = warns = unknown = 0
     for i, (label, status, hint) in enumerate(results, 1):
         char = icon_char[status]
         fg = color_map[status]
@@ -1675,10 +1674,18 @@ def doctor(
             fails += 1
         elif status == "warn":
             warns += 1
+        elif status == "unknown":
+            unknown += 1
     click.echo("")
     if fails:
-        click.echo(f"[doctor] {fails} failure(s), {warns} warning(s) — some checks are red.")
+        unverified = f", {unknown} unverified" if unknown else ""
+        click.echo(
+            f"[doctor] {fails} failure(s), {warns} warning(s){unverified} — some checks are red."
+        )
         sys.exit(1)
+    elif unknown:
+        click.echo(f"[doctor] {unknown} check(s) could not be verified.")
+        sys.exit(3)
     elif warns:
         click.echo(f"[doctor] all critical checks passed; {warns} warning(s) above.")
         sys.exit(0)

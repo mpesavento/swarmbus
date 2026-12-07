@@ -1340,6 +1340,57 @@ def _doctor():
     return result, envs
 
 
+@pytest.mark.parametrize(
+    ("pid", "broker_fails", "exit_code", "freshness_status", "summary"),
+    [
+        ("0", False, 0, "[·]", "[doctor] all green."),
+        ("4242", False, 3, "[?]", "1 check(s) could not be verified."),
+        ("4242", True, 1, "[?]", "1 failure(s), 0 warning(s), 1 unverified"),
+    ],
+)
+def test_doctor_reports_unverified_daemon_freshness(
+    tmp_path, monkeypatch, pid, broker_fails, exit_code, freshness_status, summary,
+):
+    from pathlib import Path
+
+    original_read_text = Path.read_text
+
+    def read_text(path, *args, **kwargs):
+        if path == Path("/proc/4242/stat"):
+            raise PermissionError("process details unavailable")
+        return original_read_text(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", read_text)
+    unit = {
+        "ActiveState": "active",
+        "MainPID": pid,
+        "ExecStart": "swarmbus start --invoke wake",
+    }
+    with patch("swarmbus.cli._systemd_unit_properties", return_value=unit), \
+         patch("swarmbus.cli.AgentBus") as MockBus, \
+         patch("swarmbus.cli.aiomqtt.Client") as MockClient:
+        MockBus.probe.return_value._aiomqtt_kwargs.return_value = {}
+        MockBus.probe.return_value.list_agents = AsyncMock(return_value=["sparrow"])
+        if broker_fails:
+            MockClient.side_effect = OSError("broker unavailable")
+        result = CliRunner().invoke(
+            main,
+            ["doctor", "--agent-id", "sparrow", "--state-dir", str(tmp_path / "state")],
+            env={
+                "CLAUDE_CONFIG_DIR": str(tmp_path / "claude"),
+                "SWARMBUS_OUTBOX_SPARROW": str(tmp_path / "outbox.md"),
+                "SWARMBUS_TOPIC_ROOT": "",
+            },
+        )
+
+    assert result.exit_code == exit_code, result.output
+    assert summary in result.output
+    freshness = next(line for line in result.output.splitlines() if "daemon library fresh" in line)
+    assert freshness_status in freshness
+    if pid != "0":
+        assert "process details unavailable" in freshness
+
+
 def test_doctor_does_not_create_the_outbox(tmp_path, monkeypatch):
     monkeypatch.delenv("SWARMBUS_OUTBOX", raising=False)
     outbox = tmp_path / "missing" / "deeper" / "doc-agent-outbox.md"
