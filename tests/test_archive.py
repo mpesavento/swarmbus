@@ -464,6 +464,87 @@ async def test_managed_store_rejects_unsafe_existing_database(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_managed_store_tolerates_state_dir_created_by_a_racing_daemon(
+    tmp_path, monkeypatch
+):
+    state_dir = tmp_path / "managed"
+    state_dir.mkdir(mode=0o700)
+    state_dir.chmod(0o700)
+    db_path = state_dir / "inbox.sqlite3"
+
+    real_exists = Path.exists
+
+    def racing_exists(self, *args, **kwargs):
+        if self == state_dir:
+            return False
+        return real_exists(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "exists", racing_exists)
+
+    real_require_mode = SQLiteMessageStore._require_mode
+    checked = []
+
+    def spy(path, expected, label):
+        checked.append((path, expected, label))
+        real_require_mode(path, expected, label)
+
+    monkeypatch.setattr(SQLiteMessageStore, "_require_mode", staticmethod(spy))
+
+    store = SQLiteMessageStore(db_path)
+    try:
+        await store.open()
+    finally:
+        await store.close()
+
+    assert (state_dir, 0o700, "directory") in checked
+    assert stat.S_IMODE(state_dir.stat().st_mode) == 0o700
+    assert stat.S_IMODE(db_path.stat().st_mode) == 0o600
+
+
+@pytest.mark.asyncio
+async def test_managed_store_race_still_rejects_unsafe_state_dir(tmp_path, monkeypatch):
+    state_dir = tmp_path / "managed"
+    state_dir.mkdir(mode=0o755)
+    state_dir.chmod(0o755)
+    db_path = state_dir / "inbox.sqlite3"
+
+    real_exists = Path.exists
+
+    def racing_exists(self, *args, **kwargs):
+        if self == state_dir:
+            return False
+        return real_exists(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "exists", racing_exists)
+
+    store = SQLiteMessageStore(db_path)
+
+    with pytest.raises(PermissionError, match="directory.*0o700"):
+        await store.open()
+    # The losing daemon must not chmod a directory it did not create.
+    assert stat.S_IMODE(state_dir.stat().st_mode) == 0o755
+    assert not db_path.exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("link", ["live", "dangling"])
+async def test_managed_store_rejects_symlinked_state_dir(tmp_path, link):
+    target = tmp_path / "real"
+    if link == "live":
+        target.mkdir(mode=0o700)
+        target.chmod(0o700)
+    state_dir = tmp_path / "managed"
+    state_dir.symlink_to(target, target_is_directory=True)
+
+    store = SQLiteMessageStore(state_dir / "inbox.sqlite3")
+
+    with pytest.raises(PermissionError, match="must not be a symlink"):
+        await store.open()
+    if link == "dangling":
+        assert not target.exists()
+
+
+@pytest.mark.asyncio
 async def test_archive_preserves_caller_managed_permissions(tmp_path, msg):
     archive_dir = tmp_path / "shared"
     archive_dir.mkdir(mode=0o755)

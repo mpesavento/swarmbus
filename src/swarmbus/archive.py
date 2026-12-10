@@ -290,23 +290,18 @@ class SQLiteMessageStore:
             parent.mkdir(parents=True, exist_ok=True)
             return
 
-        if parent.exists() or parent.is_symlink():
-            self._require_mode(
-                parent,
-                self._MANAGED_DIRECTORY_MODE,
-                "directory",
-            )
+        # Two daemons can start at once on a fresh host, so creation must not be
+        # a check-then-create: whoever loses the mkdir leaves the winner's
+        # directory (or one that already existed) exactly as it is, and the mode
+        # check below still runs on it.
+        try:
+            parent.mkdir(mode=self._MANAGED_DIRECTORY_MODE, parents=True)
+        except FileExistsError:
+            pass
         else:
-            parent.mkdir(
-                mode=self._MANAGED_DIRECTORY_MODE,
-                parents=True,
-            )
+            # The umask may have narrowed the mode mkdir was given.
             os.chmod(parent, self._MANAGED_DIRECTORY_MODE)
-            self._require_mode(
-                parent,
-                self._MANAGED_DIRECTORY_MODE,
-                "directory",
-            )
+        self._require_mode(parent, self._MANAGED_DIRECTORY_MODE, "directory")
 
         if self.db_path.exists() or self.db_path.is_symlink():
             self._require_mode(
