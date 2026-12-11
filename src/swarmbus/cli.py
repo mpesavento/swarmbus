@@ -10,6 +10,7 @@ import sqlite3
 import stat
 import subprocess
 import sys
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import aiomqtt
@@ -47,6 +48,9 @@ from .message import (
 )
 from .topics import DEFAULT_TOPICS, UNIT_PREFIX, UNIT_SUFFIX, TopicMap
 from .trip_alert import TripAlerter
+
+
+_DOCTOR_UNVERIFIED_EXIT_CODE = 3
 
 
 @click.group()
@@ -1489,18 +1493,14 @@ def doctor(
 
     # 4. Library freshness
     if main_pid and main_pid != "0":
-        import datetime
-
         try:
-            # Compare daemon process start time to the package source mtime.
-            proc_stat = Path(f"/proc/{main_pid}/stat").read_text().split()
-            # Field 22 is start time in clock ticks since boot; convert.
+            # Field 22 follows the parenthesized command name, which may contain spaces.
+            stat_fields = Path(f"/proc/{main_pid}/stat").read_text().rsplit(")", 1)[1].split()
             boot_ts = float(Path("/proc/uptime").read_text().split()[0])
             clock_ticks = os.sysconf("SC_CLK_TCK")
-            start_since_boot = float(proc_stat[21]) / clock_ticks
-            now = datetime.datetime.now()
-            proc_started = now - datetime.timedelta(seconds=boot_ts - start_since_boot)
-            source_mtime = datetime.datetime.fromtimestamp(
+            start_since_boot = int(stat_fields[19]) / clock_ticks
+            proc_started = datetime.now() - timedelta(seconds=boot_ts - start_since_boot)
+            source_mtime = datetime.fromtimestamp(
                 Path(_ab.__file__).parent.joinpath("message.py").stat().st_mtime
             )
             if source_mtime > proc_started:
@@ -1519,9 +1519,11 @@ def doctor(
                     f"modified {source_mtime:%Y-%m-%d %H:%M:%S})",
                     "ok", None,
                 ))
-        except Exception as exc:
+        except (OSError, IndexError, ValueError) as exc:
             results.append((f"daemon library fresh.... could not verify ({exc})",
                             "unknown", None))
+        except Exception as exc:
+            results.append((f"daemon library fresh.... ERROR {exc}", "warn", None))
     else:
         results.append(("daemon library fresh.... (no daemon to check)", "skip", None))
 
@@ -1685,7 +1687,7 @@ def doctor(
         sys.exit(1)
     elif unknown:
         click.echo(f"[doctor] {unknown} check(s) could not be verified.")
-        sys.exit(3)
+        sys.exit(_DOCTOR_UNVERIFIED_EXIT_CODE)
     elif warns:
         click.echo(f"[doctor] all critical checks passed; {warns} warning(s) above.")
         sys.exit(0)
@@ -2691,17 +2693,18 @@ def _derive_invoke(host_type: str, agent_id: str, repo_root: str | None) -> str 
     return None
 
 
-def _run_step(label: str, cmd: list[str], dry_run: bool) -> bool:
-    """Run a single init step, printing progress and result.
+def _run_step(
+    label: str,
+    cmd: list[str],
+    dry_run: bool,
+    *,
+    warning_exit_code: int | None = None,
+) -> bool:
+    """Run an init step and report whether init can continue.
 
-    In dry-run mode prints the command instead of executing it.
-    On failure prints captured stdout + stderr so the operator sees
-    what went wrong (setup scripts emit to stdout, not just stderr).
-
-    Returns True on success, False on failure.
+    Dry runs print the command. Nonzero exits print the child's output,
+    including when the caller recognizes the exit as a warning.
     """
-    import subprocess as _sp
-
     padding = max(0, 40 - len(label))
     dots = "." * padding
     click.echo(f"  {label} {dots} ", nl=False)
@@ -2715,13 +2718,17 @@ def _run_step(label: str, cmd: list[str], dry_run: bool) -> bool:
     if result.returncode == 0:
         click.echo(click.style("✓", fg="green"))
         return True
+
+    warned = result.returncode == warning_exit_code
+    if warned:
+        click.echo(click.style("⚠ warning", fg="yellow"))
     else:
         click.echo(click.style("✗ failed", fg="red", bold=True))
-        if result.stdout.strip():
-            click.echo(f"    stdout: {result.stdout.strip()}")
-        if result.stderr.strip():
-            click.echo(f"    stderr: {result.stderr.strip()}")
-        return False
+    if result.stdout.strip():
+        click.echo(f"    stdout: {result.stdout.strip()}")
+    if result.stderr.strip():
+        click.echo(f"    stderr: {result.stderr.strip()}")
+    return warned
 
 
 def _step_broker(
@@ -2940,7 +2947,7 @@ def _step_doctor(agent_id: str, topic_root: str, dry_run: bool) -> bool:
     # One token, so an empty root reaches doctor as the unrooted layout rather
     # than swallowing the next argument.
     cmd.append(f"--topic-root={topic_root}")
-    return _run_step(label, cmd, dry_run)
+    return _run_step(label, cmd, dry_run, warning_exit_code=_DOCTOR_UNVERIFIED_EXIT_CODE)
 
 
 @main.command()

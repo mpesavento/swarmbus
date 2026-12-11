@@ -9,7 +9,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 from click.testing import CliRunner
 
-from swarmbus.cli import _derive_invoke, _run_step, main
+from swarmbus.cli import _derive_invoke, _run_step, _step_doctor, main
 from swarmbus.topics import TopicMap
 
 
@@ -312,7 +312,7 @@ class TestPluginStepArgs:
         runner = CliRunner()
         captured_cmds = []
 
-        def fake_run_step(label, cmd, dry_run):
+        def fake_run_step(label, cmd, dry_run, **_kwargs):
             captured_cmds.append(cmd)
             return True
 
@@ -335,7 +335,7 @@ class TestPluginStepArgs:
         runner = CliRunner()
         captured_cmds = []
 
-        def fake_run_step(label, cmd, dry_run):
+        def fake_run_step(label, cmd, dry_run, **_kwargs):
             captured_cmds.append(cmd)
             return True
 
@@ -369,7 +369,7 @@ class TestExitCodes:
         runner = CliRunner()
         call_count = [0]
 
-        def fake_run_step(label, cmd, dry_run):
+        def fake_run_step(label, cmd, dry_run, **_kwargs):
             call_count[0] += 1
             # broker is first real step call
             if call_count[0] == 1:
@@ -386,7 +386,7 @@ class TestExitCodes:
     def test_partial_failure_exits_1(self):
         runner = CliRunner()
 
-        def fake_run_step(label, cmd, dry_run):
+        def fake_run_step(label, cmd, dry_run, **_kwargs):
             # doctor step fails
             if "doctor" in " ".join(cmd):
                 return False
@@ -398,6 +398,35 @@ class TestExitCodes:
                 "init", "--agent-id", "test", "--skip-broker",
             ])
         assert result.exit_code == 1
+
+    @pytest.mark.parametrize(
+        ("doctor_exit", "detail", "init_exit", "step_status"),
+        [
+            (3, "1 check(s) could not be verified.", 0, "⚠ warning"),
+            (1, "1 failure(s)", 1, "✗ failed"),
+            (2, "doctor could not run", 1, "✗ failed"),
+        ],
+    )
+    def test_doctor_exit_status(self, doctor_exit, detail, init_exit, step_status):
+        def run(cmd, **kwargs):
+            if "doctor" in cmd:
+                return subprocess.CompletedProcess(
+                    cmd, doctor_exit, f"[doctor] {detail}", ""
+                )
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        with _patch_platform(), patch("subprocess.run", side_effect=run):
+            result = CliRunner().invoke(main, [
+                "init", "--agent-id", "sparrow", "--host-type", "none", "--skip-broker",
+            ])
+
+        assert result.exit_code == init_exit, result.output
+        step = next(
+            line for line in result.output.splitlines()
+            if line.strip().startswith("Doctor ")
+        )
+        assert step_status in step
+        assert detail in result.output
 
     def test_broker_resolve_error_exits_1(self):
         runner = CliRunner()
@@ -416,10 +445,9 @@ class TestStepDoctor:
     verbatim as the executable name and raises FileNotFoundError)."""
 
     def test_doctor_uses_swarmbus_on_path(self):
-        from swarmbus.cli import _step_doctor
         captured = []
 
-        def fake_run_step(label, cmd, dry_run):
+        def fake_run_step(label, cmd, dry_run, **_kwargs):
             captured.append(cmd)
             return True
 
@@ -433,10 +461,9 @@ class TestStepDoctor:
 
     def test_doctor_fallback_is_list_not_string(self):
         """When swarmbus not on PATH, cmd must be a proper list of strings."""
-        from swarmbus.cli import _step_doctor
         captured = []
 
-        def fake_run_step(label, cmd, dry_run):
+        def fake_run_step(label, cmd, dry_run, **_kwargs):
             captured.append(cmd)
             return True
 
@@ -1027,7 +1054,7 @@ def _init_steps(*args):
     """argv of every step `init` would run, with the step runner stubbed out."""
     captured: list[list[str]] = []
 
-    def fake_run_step(label, cmd, dry_run):
+    def fake_run_step(label, cmd, dry_run, **_kwargs):
         captured.append(cmd)
         return True
 

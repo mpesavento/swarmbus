@@ -1,5 +1,7 @@
 import json
 import os
+from datetime import datetime
+from pathlib import Path
 from unittest.mock import patch, AsyncMock, MagicMock
 import pytest
 from click.testing import CliRunner
@@ -1341,34 +1343,76 @@ def _doctor():
 
 
 @pytest.mark.parametrize(
-    ("pid", "broker_fails", "exit_code", "freshness_status", "summary"),
+    ("process", "broker_fails", "wake_wired", "exit_code", "freshness", "summary"),
     [
-        ("0", False, 0, "[·]", "[doctor] all green."),
-        ("4242", False, 3, "[?]", "1 check(s) could not be verified."),
-        ("4242", True, 1, "[?]", "1 failure(s), 0 warning(s), 1 unverified"),
+        pytest.param(
+            None, False, True, 0, "[·] {probe} (no daemon to check)", "all green.",
+            id="no-daemon",
+        ),
+        pytest.param(
+            PermissionError("process details unavailable"), False, True, 3,
+            "[?] {probe} could not verify", "1 check(s) could not be verified.",
+            id="unverified",
+        ),
+        pytest.param(
+            PermissionError("process details unavailable"), False, False, 3,
+            "[?] {probe} could not verify", "1 check(s) could not be verified.",
+            id="unverified-over-warning",
+        ),
+        pytest.param(
+            PermissionError("process details unavailable"), True, True, 1,
+            "[?] {probe} could not verify", "1 failure(s), 0 warning(s), 1 unverified",
+            id="failure-over-unverified",
+        ),
+        pytest.param(
+            "80000", False, True, 0, "[✓] {probe} ok", "all green.", id="fresh",
+        ),
+        pytest.param(
+            "20000", False, True, 1, "[✗] {probe} STALE", "1 failure(s)", id="stale",
+        ),
+        pytest.param(
+            "bad", False, True, 3,
+            "[?] {probe} could not verify", "1 check(s) could not be verified.",
+            id="malformed-process-stat",
+        ),
+        pytest.param(
+            RuntimeError("unexpected probe error"), False, True, 0,
+            "[⚠] {probe} ERROR", "1 warning(s) above.", id="unexpected-warning",
+        ),
     ],
 )
-def test_doctor_reports_unverified_daemon_freshness(
-    tmp_path, monkeypatch, pid, broker_fails, exit_code, freshness_status, summary,
+def test_doctor_reports_daemon_freshness(
+    tmp_path, monkeypatch, process, broker_fails, wake_wired, exit_code, freshness, summary,
 ):
-    from pathlib import Path
-
     original_read_text = Path.read_text
 
     def read_text(path, *args, **kwargs):
         if path == Path("/proc/4242/stat"):
-            raise PermissionError("process details unavailable")
+            if isinstance(process, Exception):
+                raise process
+            fields = ["S", *["0"] * 18, process]
+            return "4242 (daemon worker) " + " ".join(fields)
+        if path == Path("/proc/uptime"):
+            return "1000.00 1000.00\n"
         return original_read_text(path, *args, **kwargs)
 
     monkeypatch.setattr(Path, "read_text", read_text)
+    monkeypatch.setattr("swarmbus.__file__", str(tmp_path / "__init__.py"))
+    source = tmp_path / "message.py"
+    source.touch()
+    os.utime(source, (1500, 1500))
+
     unit = {
         "ActiveState": "active",
-        "MainPID": pid,
-        "ExecStart": "swarmbus start --invoke wake",
+        "MainPID": "0" if process is None else "4242",
+        "ExecStart": "swarmbus start --invoke wake" if wake_wired else "swarmbus start",
     }
     with patch("swarmbus.cli._systemd_unit_properties", return_value=unit), \
+         patch("swarmbus.cli.datetime", wraps=datetime) as clock, \
+         patch("swarmbus.cli.os.sysconf", return_value=100), \
          patch("swarmbus.cli.AgentBus") as MockBus, \
          patch("swarmbus.cli.aiomqtt.Client") as MockClient:
+        clock.now.return_value = datetime.fromtimestamp(2000)
         MockBus.probe.return_value._aiomqtt_kwargs.return_value = {}
         MockBus.probe.return_value.list_agents = AsyncMock(return_value=["sparrow"])
         if broker_fails:
@@ -1385,10 +1429,11 @@ def test_doctor_reports_unverified_daemon_freshness(
 
     assert result.exit_code == exit_code, result.output
     assert summary in result.output
-    freshness = next(line for line in result.output.splitlines() if "daemon library fresh" in line)
-    assert freshness_status in freshness
-    if pid != "0":
-        assert "process details unavailable" in freshness
+    assert freshness.format(probe="4. daemon library fresh....") in result.output
+    if not wake_wired:
+        assert "[⚠] 5. --invoke wired" in result.output
+    if isinstance(process, Exception):
+        assert str(process) in result.output
 
 
 def test_doctor_does_not_create_the_outbox(tmp_path, monkeypatch):
