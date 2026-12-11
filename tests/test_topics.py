@@ -735,6 +735,24 @@ def test_a_malformed_address_is_refused(address):
         agent_id_for_topic_address(address)
 
 
+def test_reserves_the_persistent_client_id_prefix_for_second_levels():
+    persistent_client_id = TopicMap().session_client_id("wren")
+    address = f"flock/{persistent_client_id}"
+    agent_id = f"flock__{persistent_client_id}"
+
+    with pytest.raises(ValueError, match="reserved second-level prefix"):
+        agent_id_for_topic_address(address)
+    with pytest.raises(ValueError, match="reserved second-level prefix"):
+        live_session_client_id(agent_id, address)
+
+    assert two_level_topic_address(agent_id) is None
+    assert agent_id_for_topic_address(agent_id) == agent_id
+    assert (
+        agent_id_for_topic_address(f"{persistent_client_id}/worker")
+        == f"{persistent_client_id}__worker"
+    )
+
+
 def test_only_one_two_level_address_owns_an_agent_id():
     """``a_/b`` and ``a/_b`` both join to ``a___b``.
 

@@ -34,6 +34,7 @@ UNIT_SEPARATOR = ":"
 SYSTEMD_UNIT_NAME_MAX_BYTES = 255
 #: swarmbus's own MQTT client-id bound; separate from systemd's limit.
 SWARMBUS_CLIENT_ID_MAX_BYTES = 255
+_PERSISTENT_CLIENT_ID_PREFIX = "swarmbus-"
 #: Suffix of the file a swarmbus systemd unit appends its output to.
 LOG_SUFFIX = ".log"
 #: Suffix of the default inbox file the listener daemon file-bridges to.
@@ -85,6 +86,11 @@ def agent_id_for_topic_address(topic_address: str) -> str:
         )
     for level in levels:
         _validate_agent_id(level)
+    if len(levels) == 2 and levels[1].startswith(_PERSISTENT_CLIENT_ID_PREFIX):
+        raise ValueError(
+            f"topic address {topic_address!r} uses the reserved second-level "
+            f"prefix {_PERSISTENT_CLIENT_ID_PREFIX!r}"
+        )
     agent_id = _validate_agent_id(NAMESPACE_SEPARATOR.join(levels))
     if len(levels) == 2 and agent_id.split(NAMESPACE_SEPARATOR) != levels:
         raise ValueError(
@@ -98,7 +104,11 @@ def agent_id_for_topic_address(topic_address: str) -> str:
 def two_level_topic_address(agent_id: str) -> str | None:
     """The two-level address an agent id may live at, or None."""
     levels = agent_id.split(NAMESPACE_SEPARATOR)
-    if len(levels) != 2 or not all(levels):
+    if (
+        len(levels) != 2
+        or not all(levels)
+        or levels[1].startswith(_PERSISTENT_CLIENT_ID_PREFIX)
+    ):
         return None
     return "/".join(levels)
 
@@ -131,7 +141,8 @@ def live_session_client_id(
 
     ⚠️ The id is only this session's level, so it is unique on the broker only
     if session names are. Generate them unique across the broker, not merely
-    within a login.
+    within a login. The ``swarmbus-`` prefix is reserved for persistent
+    client identifiers.
     """
     address = topic_address_for_agent(agent_id, topic_address)
     if "/" in address:
@@ -315,7 +326,7 @@ class TopicMap:
         error says so -- a message blaming the protocol would send a reader
         looking for a rule that is not in it.
         """
-        client_id = f"swarmbus-{self.agent_scope(agent_id)}"
+        client_id = f"{_PERSISTENT_CLIENT_ID_PREFIX}{self.agent_scope(agent_id)}"
         encoded = len(client_id.encode("utf-8"))
         if encoded > SWARMBUS_CLIENT_ID_MAX_BYTES:
             raise ValueError(
