@@ -855,6 +855,7 @@ def _topic_client(payloads):
             async def _gen():
                 for p in payloads:
                     yield _Msg(p)
+                await asyncio.sleep(30)
             return _gen()
 
     return _Client()

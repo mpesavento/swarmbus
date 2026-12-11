@@ -91,8 +91,8 @@ def create_mcp_app(runtime: _MCPRuntime) -> _MCPApp:
     ) -> dict[str, str]:
         """Publish a message for another agent.
 
-        Returns the archived message ID and target as publication
-        correlation, not proof of recipient delivery. When answering a
+        Returns message_id and to for publication correlation. message_id
+        is the same envelope id used by read_inbox. When answering a
         message from read_inbox, pass its id as in_reply_to so the reply
         carries the chain's hop count; without it the reply starts a new
         chain.

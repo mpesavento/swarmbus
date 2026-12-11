@@ -39,7 +39,7 @@ from .runtime import (
 )
 from .topics import DEFAULT_TOPICS, TopicMap
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 MAX_FRAME_BYTES = 1024 * 1024
 _FRAME_HEADER = struct.Struct("!I")
 # Linux SO_PEERCRED returns struct ucred {pid, uid, gid}.
