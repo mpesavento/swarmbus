@@ -6,7 +6,7 @@ import re
 import unicodedata
 import uuid
 from datetime import datetime, timezone
-from typing import Optional
+from typing import Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -17,6 +17,8 @@ DEFAULT_HOP_LIMIT = 8     # Mike, 2026-10-16: 4 until the rate limit exists, the
 DEFAULT_RATE_LIMIT = 20       # messages one sender may deliver per RATE_WINDOW, per topic
 DEFAULT_RATE_COOLDOWN = 600.0 # seconds a sender that goes over is held (Mike: "say 10 minutes")
 RATE_WINDOW = 60.0            # seconds; the bucket refills DEFAULT_RATE_LIMIT tokens per window
+
+SendPriority = Literal["low", "normal", "high"]
 
 # Reserved — these collide with topic semantics and cannot be used as an
 # agent's own registered ID. They are still valid as a `to` field on a
