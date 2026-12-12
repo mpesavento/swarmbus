@@ -272,6 +272,39 @@ async def test_state_page_proxy_rejects_malformed_envelopes(result):
 
 
 @pytest.mark.asyncio
+async def test_directory_page_proxy_rejects_a_v1_daemon(tmp_path):
+    socket_path = tmp_path / "legacy.sock"
+    requests = []
+
+    async def v1_daemon(reader, writer):
+        try:
+            requests.append(await _read_frame(reader))
+            writer.write(_encode_frame({
+                "schema_version": 1,
+                "ok": False,
+                "error": {
+                    "code": "protocol_error",
+                    "message": "unsupported RPC schema_version",
+                },
+            }))
+            await writer.drain()
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    async with await asyncio.start_unix_server(v1_daemon, path=socket_path):
+        proxy = LocalRuntimeProxy(socket_path)
+        with pytest.raises(LocalRPCProtocolError, match="unsupported RPC response schema_version"):
+            await proxy.list_states_page(
+                include_offline=False, lifecycle=None, limit=50, cursor=None
+            )
+
+    assert len(requests) == 1
+    assert requests[0]["schema_version"] == 2
+    assert requests[0]["operation"] == "list_states_page"
+
+
+@pytest.mark.asyncio
 async def test_four_clients_can_reuse_the_same_request_shape(tmp_path):
     socket_path = tmp_path / "runtime.sock"
     runtime = _FakeRuntime()

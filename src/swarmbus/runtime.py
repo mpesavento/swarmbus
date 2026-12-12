@@ -19,6 +19,7 @@ from .message import (
     DEFAULT_RATE_COOLDOWN,
     DEFAULT_RATE_LIMIT,
     AgentMessage,
+    _compact_json_bytes,
     _validate_registered_agent_id,
     sanitize_field,
 )
@@ -47,13 +48,7 @@ def _bound_inbox_page(messages: list[dict]) -> list[dict]:
     page: list[dict] = []
     serialized_bytes = 2
     for message in messages:
-        added_bytes = len(
-            json.dumps(
-                message,
-                ensure_ascii=False,
-                separators=(",", ":"),
-            ).encode("utf-8")
-        ) + (1 if page else 0)
+        added_bytes = len(_compact_json_bytes(message)) + (1 if page else 0)
         if serialized_bytes + added_bytes > MAX_INBOX_PAGE_BYTES:
             break
         page.append(message)
@@ -881,6 +876,15 @@ class ManagedMCPRuntime:
                 continue
             self._replay_settled = True
 
+    async def _read_inbox_page(self, max_messages: int) -> list[dict]:
+        # An injected store can implement the original count-only read.
+        if type(self.store) is SQLiteMessageStore:
+            return await self.store.read(
+                max_messages=max_messages,
+                max_page_bytes=MAX_INBOX_PAGE_BYTES,
+            )
+        return _bound_inbox_page(await self.store.read(max_messages=max_messages))
+
     async def read_inbox(
         self,
         *,
@@ -910,14 +914,14 @@ class ManagedMCPRuntime:
                 timeout=wait_seconds,
             )
 
-        messages = await self.store.read(max_messages=max_messages)
+        messages = await self._read_inbox_page(max_messages)
         if messages:
-            return _bound_inbox_page(messages)
+            return messages
         if self.connected:
             await self._await_startup_replay()
-            messages = await self.store.read(max_messages=max_messages)
+            messages = await self._read_inbox_page(max_messages)
             if messages:
-                return _bound_inbox_page(messages)
+                return messages
             if self._state is RuntimeState.STORE_DEGRADED:
                 raise self._transport_unavailable()
             return []
@@ -936,9 +940,9 @@ class ManagedMCPRuntime:
         deadline = loop.time() + timeout
         await self._await_startup_replay()
         while True:
-            messages = await self.store.read(max_messages=max_messages)
+            messages = await self._read_inbox_page(max_messages)
             if messages:
-                return _bound_inbox_page(messages)
+                return messages
             if (
                 not self.connected
                 or self._state is RuntimeState.STORE_DEGRADED
@@ -948,9 +952,9 @@ class ManagedMCPRuntime:
             if remaining <= 0:
                 return []
             async with self._inbox_condition:
-                messages = await self.store.read(max_messages=max_messages)
+                messages = await self._read_inbox_page(max_messages)
                 if messages:
-                    return _bound_inbox_page(messages)
+                    return messages
                 if (
                     not self.connected
                     or self._state is RuntimeState.STORE_DEGRADED

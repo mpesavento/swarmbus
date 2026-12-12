@@ -9,10 +9,13 @@ from typing import Literal
 
 from pydantic import BaseModel, Field, field_validator
 
-from .message import _validate_agent_id, sanitize_field
+from .message import _compact_json_bytes, _validate_agent_id, sanitize_field
 from .topics import DEFAULT_TOPICS, TopicMap
 
 MAX_STATUS_LENGTH = 280
+MAX_WORKING_SET_ENTRIES = 64
+MAX_WORKING_SET_LENGTH = 1024
+MAX_CAPABILITY_ENTRIES = 64
 MAX_CAPABILITY_LENGTH = 128
 DEFAULT_STATE_PAGE_SIZE = 50
 MAX_STATE_PAGE_SIZE = 100
@@ -45,16 +48,6 @@ def _decode_state_cursor(cursor: str) -> str:
         raise ValueError("invalid agent-state cursor") from exc
 
 
-def _serialized_bytes(value: object) -> int:
-    return len(
-        json.dumps(
-            value,
-            ensure_ascii=False,
-            separators=(",", ":"),
-        ).encode("utf-8")
-    )
-
-
 #: Payload key holding the first-sighting stamp maintenance writes onto a
 #: presence record that has no registry record to age against.
 PRESENCE_FIRST_SEEN_OFFLINE_KEY = "first_seen_offline"
@@ -64,7 +57,8 @@ def _normalize_string_list(
     value: object,
     *,
     field_name: str,
-    max_item_length: int | None = None,
+    max_items: int,
+    max_item_length: int,
 ) -> list[str]:
     if not isinstance(value, list):
         raise ValueError(f"{field_name} must be a list of strings")
@@ -76,12 +70,14 @@ def _normalize_string_list(
         item = sanitize_field(item).strip()
         if not item:
             raise ValueError(f"{field_name} entries cannot be empty")
-        if max_item_length is not None and len(item) > max_item_length:
+        if len(item) > max_item_length:
             raise ValueError(
                 f"{field_name} entries cannot exceed "
                 f"{max_item_length} characters"
             )
         if item not in seen:
+            if len(normalized) >= max_items:
+                raise ValueError(f"{field_name} cannot exceed {max_items} entries")
             seen.add(item)
             normalized.append(item)
     return normalized
@@ -129,7 +125,12 @@ class RegistryRecord(BaseModel):
     @field_validator("working_set", mode="before")
     @classmethod
     def normalize_working_set(cls, value: object) -> list[str]:
-        return _normalize_string_list(value, field_name="working_set")
+        return _normalize_string_list(
+            value,
+            field_name="working_set",
+            max_items=MAX_WORKING_SET_ENTRIES,
+            max_item_length=MAX_WORKING_SET_LENGTH,
+        )
 
     @field_validator("capabilities", mode="before")
     @classmethod
@@ -137,6 +138,7 @@ class RegistryRecord(BaseModel):
         return _normalize_string_list(
             value,
             field_name="capabilities",
+            max_items=MAX_CAPABILITY_ENTRIES,
             max_item_length=MAX_CAPABILITY_LENGTH,
         )
 
@@ -593,9 +595,21 @@ class RegistryCache:
             ]
 
         items: list[dict] = []
+        # The cap covers the items array. The 1 MiB RPC frame leaves room
+        # for the page object, cursor, and RPC envelope.
         serialized_bytes = 2
         for state in states:
-            added_bytes = _serialized_bytes(state) + (1 if items else 0)
+            item_bytes = len(_compact_json_bytes(state))
+            if item_bytes + 2 > MAX_STATE_PAGE_BYTES:
+                state = {
+                    "agent_id": state["agent_id"],
+                    "online": state["online"],
+                    "lifecycle": state["lifecycle"],
+                    "oversized": True,
+                    "untrusted": True,
+                }
+                item_bytes = len(_compact_json_bytes(state))
+            added_bytes = item_bytes + (1 if items else 0)
             if serialized_bytes + added_bytes > MAX_STATE_PAGE_BYTES:
                 break
             items.append(state)

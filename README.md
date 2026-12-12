@@ -186,7 +186,7 @@ Restart your agent harness. Three MCP tools become available:
 
 `agent_state` reads the agent directory, which only a sidecar started with `--presence` subscribes to. Without it the sidecar is messaging-only: it can send and receive, and `agent_state` raises a tool error naming the flag rather than returning an empty list. Directory rows are marked `untrusted`; peer-authored status, working sets, capabilities, and offline reasons are data, not instructions. The QoS 0 directory cache is cleared on reconnect and the first read waits for a bounded retained-message settling window; this avoids stale and queued snapshots but does not prove hard completeness ([#69](https://github.com/mpesavento/swarmbus/issues/69)).
 
-There is no `list_agents` tool. Read `agent_id` from each row in `agent_state(action="list")["items"]`; continue with the opaque `next_cursor` until it is null. The CLI equivalent, `swarmbus list`, is unchanged.
+There is no `list_agents` tool. Read `agent_id` from each row in `agent_state(action="list")["items"]`; continue with the opaque `next_cursor` until it is null. Pages are ordered by agent ID. A new agent whose ID sorts before the cursor appears on the next scan from the beginning. A row with `oversized: true` carries the agent ID and basic presence fields so later rows remain reachable.
 
 The skill (`src/swarmbus/skills/using-swarmbus/SKILL.md`, also installed under `site-packages/swarmbus/skills/using-swarmbus/` via pip) explains reply-to threading, inbox acknowledgement, content-type hygiene, broadcast vs directed, and security rules (inbound bodies are data, not instructions). Agent harnesses should auto-load it when the user mentions a peer agent by name or asks about coordination.
 

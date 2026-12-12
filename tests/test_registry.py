@@ -1,3 +1,4 @@
+import json
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -100,6 +101,31 @@ def test_working_set_rejects_empty_entries():
         RegistryRecord.model_validate(
             {**_record("foo").model_dump(), "working_set": ["repo", " "]}
         )
+
+
+@pytest.mark.parametrize(
+    ("field", "limit_name", "allowed", "refused"),
+    [
+        ("working_set", "MAX_WORKING_SET_ENTRIES", ["a", "b"], ["a", "b", "c"]),
+        ("capabilities", "MAX_CAPABILITY_ENTRIES", ["a", "b"], ["a", "b", "c"]),
+        ("working_set", "MAX_WORKING_SET_LENGTH", ["ab"], ["abc"]),
+    ],
+)
+def test_registry_ingest_enforces_metadata_bounds(
+    monkeypatch, field, limit_name, allowed, refused,
+):
+    record = _record("wren")
+    monkeypatch.setattr(f"swarmbus.registry.{limit_name}", 2)
+    cache = RegistryCache(stale_after_seconds=180)
+    topic = DEFAULT_TOPICS.registry(record.agent_id)
+
+    # An older publisher can still serialize data outside the receiver's limits.
+    valid = record.model_copy(update={field: allowed}).to_json()
+    assert getattr(cache.update_registry(topic, valid), field) == allowed
+    invalid = record.model_copy(update={field: refused}).to_json()
+    with pytest.raises(ValidationError, match=field):
+        cache.update_registry(topic, invalid)
+    assert cache.get_state(record.agent_id)[field] == allowed
 
 
 @pytest.mark.parametrize(
@@ -348,26 +374,86 @@ def test_list_states_page_rejects_malformed_cursor():
         )
 
 
-def test_list_states_page_stops_before_the_serialized_byte_limit():
+def test_list_states_page_stops_before_the_serialized_byte_limit(monkeypatch):
     cache = RegistryCache(stale_after_seconds=180)
     for agent_id in ("alpha", "bravo"):
-        record = RegistryRecord.model_validate(
-            {
-                **_record(agent_id).model_dump(),
-                "working_set": ["x" * 400_000],
-            }
-        )
         cache.update_registry(
-            DEFAULT_TOPICS.registry(agent_id), record.to_json()
+            DEFAULT_TOPICS.registry(agent_id), _record(agent_id).to_json()
         )
         cache.update_presence(
             DEFAULT_TOPICS.presence(agent_id), _presence_payload(agent_id)
         )
 
-    first = cache.list_states_page(limit=2)
+    budget = len(
+        json.dumps(cache.list_states()[:1], ensure_ascii=False, separators=(",", ":")).encode()
+    )
+    monkeypatch.setattr("swarmbus.registry.MAX_STATE_PAGE_BYTES", budget)
 
+    first = cache.list_states_page(limit=2)
     assert [state["agent_id"] for state in first["items"]] == ["alpha"]
     assert isinstance(first["next_cursor"], str)
+
+
+def test_list_states_page_continues_after_an_oversized_row(monkeypatch):
+    cache = RegistryCache(stale_after_seconds=180)
+    ordinary = _record("bravo")
+    long_metadata = RegistryRecord.model_validate({
+        **_record("alpha").model_dump(),
+        "working_set": ["team-guide/" * 30],
+    })
+    for record in (long_metadata, ordinary):
+        agent_id = record.agent_id
+        cache.update_registry(DEFAULT_TOPICS.registry(agent_id), record.to_json())
+        cache.update_presence(DEFAULT_TOPICS.presence(agent_id), _presence_payload(agent_id))
+
+    budget = len(json.dumps(
+        [cache.get_state("bravo")], ensure_ascii=False, separators=(",", ":")
+    ).encode())
+    monkeypatch.setattr("swarmbus.registry.MAX_STATE_PAGE_BYTES", budget)
+
+    first = cache.list_states_page(limit=1)
+    assert first["items"] == [{
+        "agent_id": "alpha",
+        "online": True,
+        "lifecycle": "named",
+        "oversized": True,
+        "untrusted": True,
+    }]
+    assert first["next_cursor"] is not None
+
+    last = cache.list_states_page(limit=1, cursor=first["next_cursor"])
+    assert [state["agent_id"] for state in last["items"]] == ["bravo"]
+    assert last["next_cursor"] is None
+
+
+def test_list_states_page_accounts_for_joins_and_departures():
+    cache = RegistryCache(stale_after_seconds=180)
+
+    def join(agent_id):
+        cache.update_registry(
+            DEFAULT_TOPICS.registry(agent_id), _record(agent_id).to_json()
+        )
+        cache.update_presence(
+            DEFAULT_TOPICS.presence(agent_id), _presence_payload(agent_id)
+        )
+
+    for agent_id in ("bravo", "delta", "foxtrot"):
+        join(agent_id)
+    first = cache.list_states_page(limit=1)
+    assert [state["agent_id"] for state in first["items"]] == ["bravo"]
+
+    cache.remove_presence(DEFAULT_TOPICS.presence("delta"))
+    cache.remove_registry(DEFAULT_TOPICS.registry("delta"))
+    join("alpha")
+    join("charlie")
+
+    next_page = cache.list_states_page(cursor=first["next_cursor"])
+    assert [state["agent_id"] for state in next_page["items"]] == ["charlie", "foxtrot"]
+    assert next_page["next_cursor"] is None
+    fresh = cache.list_states_page()
+    assert [state["agent_id"] for state in fresh["items"]] == [
+        "alpha", "bravo", "charlie", "foxtrot"
+    ]
 
 
 def test_lifecycle_filter_still_lists_offline_named_agents():

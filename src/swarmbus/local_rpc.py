@@ -23,7 +23,12 @@ except ImportError:
     fcntl = None
 
 from . import __version__
-from .message import DEFAULT_HOP_LIMIT, DEFAULT_RATE_COOLDOWN, DEFAULT_RATE_LIMIT
+from .message import (
+    DEFAULT_HOP_LIMIT,
+    DEFAULT_RATE_COOLDOWN,
+    DEFAULT_RATE_LIMIT,
+    _compact_json_bytes,
+)
 from .mcp_server import (
     FastMCP,
     _MCP_AVAILABLE,
@@ -182,11 +187,7 @@ _REMOTE_ERRORS: dict[str, type[Exception]] = {
 
 def _encode_frame(payload: dict[str, Any]) -> bytes:
     try:
-        body = json.dumps(
-            payload,
-            separators=(",", ":"),
-            ensure_ascii=False,
-        ).encode("utf-8")
+        body = _compact_json_bytes(payload)
     except (TypeError, ValueError) as exc:
         raise LocalRPCProtocolError("RPC payload is not JSON serializable") from exc
     if not body or len(body) > MAX_FRAME_BYTES:

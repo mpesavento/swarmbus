@@ -3,6 +3,7 @@ import inspect
 import json
 import logging
 import sqlite3
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from typing import get_args
 from unittest.mock import AsyncMock, MagicMock
@@ -17,7 +18,6 @@ from swarmbus.registry import AgentLifecycle, RegistryRecord, presence_payload
 from swarmbus.runtime import (
     AcknowledgementError,
     DirectoryState,
-    MAX_INBOX_PAGE_BYTES,
     ManagedMCPRuntime,
     PresenceRequiredError,
     RuntimeFatalError,
@@ -427,23 +427,55 @@ async def test_read_inbox_ack_only_succeeds_while_disconnected():
 
 
 @pytest.mark.asyncio
-async def test_read_inbox_stops_before_the_serialized_byte_limit():
-    store = _FakeStore([])
-    store.read = AsyncMock(
-        return_value=[
-            {"id": "message-1", "body": "x" * 400_000},
-            {"id": "message-2", "body": "x" * 400_000},
-        ]
-    )
-    runtime = _runtime(store)
-    runtime._client = _FakeClient()
+async def test_read_inbox_counts_escaped_bytes_in_real_messages(tmp_path, monkeypatch):
+    runtime = ManagedMCPRuntime(agent_id="foo", state_path=tmp_path / "inbox.sqlite3")
+    body = (
+        'a "quoted path" with a backslash \\ and a snowman ☃'
+        + "\n\t"
+    ) * 12
+    messages = [
+        AgentMessage.create(from_="wren", to="foo", subject="hello", body=body)
+        for _ in range(2)
+    ]
+    for message in messages:
+        await runtime.store.store(message, source_topic=runtime.topics.inbox("foo"))
 
-    result = await runtime.read_inbox(max_messages=10)
+    rows = await runtime.store.read()
+    pair_size = len(json.dumps(rows, ensure_ascii=False, separators=(",", ":")).encode())
+    escaped_size = len(json.dumps(body, ensure_ascii=False).encode()) - 2
+    budget = pair_size - (escaped_size - len(body.encode()))
+    monkeypatch.setattr("swarmbus.runtime.MAX_INBOX_PAGE_BYTES", budget)
 
-    assert [item["id"] for item in result] == ["message-1"]
-    assert len(
-        json.dumps(result, separators=(",", ":")).encode("utf-8")
-    ) <= MAX_INBOX_PAGE_BYTES
+    first_page = await runtime.read_inbox()
+    assert [row["id"] for row in first_page] == [messages[0].id]
+    assert len(json.dumps(first_page, ensure_ascii=False, separators=(",", ":")).encode()) <= budget
+
+    second_page = await runtime.read_inbox(ack_ids=[messages[0].id])
+    assert [row["id"] for row in second_page] == [messages[1].id]
+
+
+@pytest.mark.asyncio
+async def test_read_inbox_quarantines_a_row_that_cannot_fit(tmp_path, monkeypatch):
+    runtime = ManagedMCPRuntime(agent_id="foo", state_path=tmp_path / "inbox.sqlite3")
+    first = AgentMessage.create(from_="wren", to="foo", subject="long", body="text " * 100)
+    second = AgentMessage.create(from_="wren", to="foo", subject="short", body="hello")
+    for message in (first, second):
+        await runtime.store.store(message, source_topic=runtime.topics.inbox("foo"))
+
+    rows = await runtime.store.read()
+    budget = len(json.dumps(rows[1:], ensure_ascii=False, separators=(",", ":")).encode())
+    monkeypatch.setattr("swarmbus.runtime.MAX_INBOX_PAGE_BYTES", budget)
+
+    page = await runtime.read_inbox(max_messages=1)
+    assert [row["id"] for row in page] == [second.id]
+    assert [row["id"] for row in await runtime.store.read()] == [second.id]
+    assert await runtime.store.pending_inbox_count() == 1
+    with closing(sqlite3.connect(runtime.store.db_path)) as db:
+        quarantine = db.execute(
+            "SELECT error FROM inbox_message_quarantine WHERE message_id = ?",
+            (first.id,),
+        ).fetchone()
+    assert "exceeds the serialized page limit" in quarantine[0]
 
 
 @pytest.mark.asyncio
