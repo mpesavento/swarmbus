@@ -3,6 +3,7 @@ import inspect
 import json
 import logging
 import sqlite3
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from typing import get_args
 from unittest.mock import AsyncMock, MagicMock
@@ -426,10 +427,63 @@ async def test_read_inbox_ack_only_succeeds_while_disconnected():
 
 
 @pytest.mark.asyncio
+async def test_read_inbox_counts_escaped_bytes_in_real_messages(tmp_path, monkeypatch):
+    runtime = ManagedMCPRuntime(agent_id="foo", state_path=tmp_path / "inbox.sqlite3")
+    body = (
+        'a "quoted path" with a backslash \\ and a snowman ☃'
+        + "\n\t"
+    ) * 12
+    messages = [
+        AgentMessage.create(from_="wren", to="foo", subject="hello", body=body)
+        for _ in range(2)
+    ]
+    for message in messages:
+        await runtime.store.store(message, source_topic=runtime.topics.inbox("foo"))
+
+    rows = await runtime.store.read()
+    pair_size = len(json.dumps(rows, ensure_ascii=False, separators=(",", ":")).encode())
+    escaped_size = len(json.dumps(body, ensure_ascii=False).encode()) - 2
+    budget = pair_size - (escaped_size - len(body.encode()))
+    monkeypatch.setattr("swarmbus.runtime.MAX_INBOX_PAGE_BYTES", budget)
+
+    first_page = await runtime.read_inbox()
+    assert [row["id"] for row in first_page] == [messages[0].id]
+    assert len(json.dumps(first_page, ensure_ascii=False, separators=(",", ":")).encode()) <= budget
+
+    second_page = await runtime.read_inbox(ack_ids=[messages[0].id])
+    assert [row["id"] for row in second_page] == [messages[1].id]
+
+
+@pytest.mark.asyncio
+async def test_read_inbox_quarantines_a_row_that_cannot_fit(tmp_path, monkeypatch):
+    runtime = ManagedMCPRuntime(agent_id="foo", state_path=tmp_path / "inbox.sqlite3")
+    first = AgentMessage.create(from_="wren", to="foo", subject="long", body="text " * 100)
+    second = AgentMessage.create(from_="wren", to="foo", subject="short", body="hello")
+    for message in (first, second):
+        await runtime.store.store(message, source_topic=runtime.topics.inbox("foo"))
+
+    rows = await runtime.store.read()
+    budget = len(json.dumps(rows[1:], ensure_ascii=False, separators=(",", ":")).encode())
+    monkeypatch.setattr("swarmbus.runtime.MAX_INBOX_PAGE_BYTES", budget)
+
+    page = await runtime.read_inbox(max_messages=1)
+    assert [row["id"] for row in page] == [second.id]
+    assert [row["id"] for row in await runtime.store.read()] == [second.id]
+    assert await runtime.store.pending_inbox_count() == 1
+    with closing(sqlite3.connect(runtime.store.db_path)) as db:
+        quarantine = db.execute(
+            "SELECT error FROM inbox_message_quarantine WHERE message_id = ?",
+            (first.id,),
+        ).fetchone()
+    assert "exceeds the serialized page limit" in quarantine[0]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("kwargs", "match"),
     [
-        ({"max_messages": -1}, "max_messages"),
+        ({"max_messages": -1}, "0..10"),
+        ({"max_messages": 11}, "0..10"),
         ({"wait_seconds": -1}, "wait_seconds"),
     ],
 )
@@ -789,7 +843,7 @@ async def test_send_message_uses_held_connection():
     runtime = _runtime(_FakeStore([]))
     runtime._client = _FakeClient()
 
-    await runtime.send_message(
+    result = await runtime.send_message(
         to="wren",
         subject="hello",
         body="ping",
@@ -798,6 +852,7 @@ async def test_send_message_uses_held_connection():
 
     topic, payload = runtime._client.publish.await_args.args
     message = AgentMessage.from_json(payload)
+    assert result == {"message_id": message.id, "to": "wren"}
     assert topic == "agents/wren/inbox"
     assert message.content_type == "text/markdown"
 
@@ -1384,6 +1439,7 @@ def test_default_durable_and_presence_stay_accepted():
 _DIRECTORY_OPERATIONS = (
     ("list_agents", lambda runtime: runtime.list_agents()),
     ("list_states", lambda runtime: runtime.list_states()),
+    ("list_states_page", lambda runtime: runtime.list_states_page()),
     ("get_state", lambda runtime: runtime.get_state("wren")),
     (
         "update_state",

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import base64
+import binascii
 import json
 from datetime import datetime, timezone
 from enum import Enum
@@ -7,12 +9,45 @@ from typing import Literal
 
 from pydantic import BaseModel, Field, field_validator
 
-from .message import _validate_agent_id, sanitize_field
+from .message import _compact_json_bytes, _validate_agent_id, sanitize_field
 from .topics import DEFAULT_TOPICS, TopicMap
 
 MAX_STATUS_LENGTH = 280
+MAX_WORKING_SET_ENTRIES = 64
+MAX_WORKING_SET_LENGTH = 1024
+MAX_CAPABILITY_ENTRIES = 64
 MAX_CAPABILITY_LENGTH = 128
+DEFAULT_STATE_PAGE_SIZE = 50
+MAX_STATE_PAGE_SIZE = 100
+MAX_STATE_PAGE_BYTES = 768 * 1024
 AgentLifecycle = Literal["named", "transient"]
+_STATE_CURSOR_PREFIX = b"swarmbus-state-v1:"
+
+
+def _encode_state_cursor(agent_id: str) -> str:
+    return base64.urlsafe_b64encode(
+        _STATE_CURSOR_PREFIX + agent_id.encode("utf-8")
+    ).decode("ascii").rstrip("=")
+
+
+def _decode_state_cursor(cursor: str) -> str:
+    if not isinstance(cursor, str) or not cursor:
+        raise ValueError("cursor must be a non-empty opaque string")
+    try:
+        padded = cursor + "=" * (-len(cursor) % 4)
+        payload = base64.b64decode(
+            padded,
+            altchars=b"-_",
+            validate=True,
+        )
+        if not payload.startswith(_STATE_CURSOR_PREFIX):
+            raise ValueError
+        agent_id = payload[len(_STATE_CURSOR_PREFIX):].decode("utf-8")
+        return _validate_agent_id(agent_id)
+    except (binascii.Error, UnicodeDecodeError, ValueError) as exc:
+        raise ValueError("invalid agent-state cursor") from exc
+
+
 #: Payload key holding the first-sighting stamp maintenance writes onto a
 #: presence record that has no registry record to age against.
 PRESENCE_FIRST_SEEN_OFFLINE_KEY = "first_seen_offline"
@@ -22,7 +57,8 @@ def _normalize_string_list(
     value: object,
     *,
     field_name: str,
-    max_item_length: int | None = None,
+    max_items: int,
+    max_item_length: int,
 ) -> list[str]:
     if not isinstance(value, list):
         raise ValueError(f"{field_name} must be a list of strings")
@@ -34,12 +70,14 @@ def _normalize_string_list(
         item = sanitize_field(item).strip()
         if not item:
             raise ValueError(f"{field_name} entries cannot be empty")
-        if max_item_length is not None and len(item) > max_item_length:
+        if len(item) > max_item_length:
             raise ValueError(
                 f"{field_name} entries cannot exceed "
                 f"{max_item_length} characters"
             )
         if item not in seen:
+            if len(normalized) >= max_items:
+                raise ValueError(f"{field_name} cannot exceed {max_items} entries")
             seen.add(item)
             normalized.append(item)
     return normalized
@@ -87,7 +125,12 @@ class RegistryRecord(BaseModel):
     @field_validator("working_set", mode="before")
     @classmethod
     def normalize_working_set(cls, value: object) -> list[str]:
-        return _normalize_string_list(value, field_name="working_set")
+        return _normalize_string_list(
+            value,
+            field_name="working_set",
+            max_items=MAX_WORKING_SET_ENTRIES,
+            max_item_length=MAX_WORKING_SET_LENGTH,
+        )
 
     @field_validator("capabilities", mode="before")
     @classmethod
@@ -95,6 +138,7 @@ class RegistryRecord(BaseModel):
         return _normalize_string_list(
             value,
             field_name="capabilities",
+            max_items=MAX_CAPABILITY_ENTRIES,
             max_item_length=MAX_CAPABILITY_LENGTH,
         )
 
@@ -519,3 +563,67 @@ class RegistryCache:
         if include_offline:
             return states
         return [state for state in states if state["online"]]
+
+    def list_states_page(
+        self,
+        *,
+        include_offline: bool = False,
+        lifecycle: AgentLifecycle | None = None,
+        limit: int = DEFAULT_STATE_PAGE_SIZE,
+        cursor: str | None = None,
+    ) -> dict:
+        if (
+            isinstance(limit, bool)
+            or not isinstance(limit, int)
+            or not 1 <= limit <= MAX_STATE_PAGE_SIZE
+        ):
+            raise ValueError(
+                f"limit must be in 1..{MAX_STATE_PAGE_SIZE}"
+            )
+        after_agent_id = (
+            _decode_state_cursor(cursor) if cursor is not None else None
+        )
+        states = self.list_states(
+            include_offline=include_offline,
+            lifecycle=lifecycle,
+        )
+        if after_agent_id is not None:
+            states = [
+                state
+                for state in states
+                if state["agent_id"] > after_agent_id
+            ]
+
+        items: list[dict] = []
+        # The cap covers the items array. The 1 MiB RPC frame leaves room
+        # for the page object, cursor, and RPC envelope.
+        serialized_bytes = 2
+        for state in states:
+            item_bytes = len(_compact_json_bytes(state))
+            if item_bytes + 2 > MAX_STATE_PAGE_BYTES:
+                state = {
+                    "agent_id": state["agent_id"],
+                    "online": state["online"],
+                    "lifecycle": state["lifecycle"],
+                    "oversized": True,
+                    "untrusted": True,
+                }
+                item_bytes = len(_compact_json_bytes(state))
+            added_bytes = item_bytes + (1 if items else 0)
+            if serialized_bytes + added_bytes > MAX_STATE_PAGE_BYTES:
+                break
+            items.append(state)
+            serialized_bytes += added_bytes
+            if len(items) == limit:
+                break
+
+        if states and not items:
+            raise ValueError(
+                "one agent-state row exceeds the serialized page limit"
+            )
+        next_cursor = (
+            _encode_state_cursor(items[-1]["agent_id"])
+            if len(items) < len(states)
+            else None
+        )
+        return {"items": items, "next_cursor": next_cursor}

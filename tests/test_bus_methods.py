@@ -15,6 +15,7 @@ from unittest.mock import AsyncMock, patch
 
 import aiomqtt
 
+from swarmbus.archive import SQLiteMessageStore
 from swarmbus.bus import AgentBus, _legacy_presence_payload
 from swarmbus.message import AgentMessage
 from swarmbus.registry import PresenceRecord
@@ -862,8 +863,6 @@ def _topic_client(payloads):
 
 @pytest.mark.asyncio
 async def test_read_inbox_skips_held_messages_and_records_admitted_ones(tmp_path):
-    from swarmbus.archive import SQLiteMessageStore
-
     store = SQLiteMessageStore(tmp_path / "me.sqlite3", managed=False, hop_limit=4)
     bus = AgentBus(agent_id="me", broker="localhost", hold_store=store)
     past = AgentMessage.create(from_="wren", to="me", subject="past", body="b", hops=5)
