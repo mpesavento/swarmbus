@@ -251,6 +251,7 @@ async def test_pending_metadata_is_non_consuming_and_omits_content(db_path, msg)
                 "from": msg.from_agent,
                 "received_at": state["pending_messages"][0]["received_at"],
                 "priority": msg.priority,
+                "untrusted": True,
             }
         ]
         assert "body" not in state["pending_messages"][0]
@@ -486,10 +487,11 @@ async def test_message_store_migrates_v2_rows_to_full_envelopes(db_path, msg):
             ) as cursor:
                 envelope = (await cursor.fetchone())[0]
 
-        rows = await store.read()
         assert version == 3
         assert envelope is None
-        assert rows[0]["id"] == msg.id
+        assert await store.store(msg, source_topic="agents/sparrow/inbox") is False
+        rows = await store.read()
+        assert [row["id"] for row in rows] == [msg.id]
         assert rows[0]["in_reply_to"] is None
         assert rows[0]["hops"] == 0
         assert rows[0]["origin"] is None

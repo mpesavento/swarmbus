@@ -8,7 +8,12 @@ from typing import Any, AsyncIterator, Literal, Protocol
 import aiomqtt
 
 from .archive import state_db_path
-from .message import DEFAULT_HOP_LIMIT, DEFAULT_RATE_COOLDOWN, DEFAULT_RATE_LIMIT
+from .message import (
+    DEFAULT_HOP_LIMIT,
+    DEFAULT_RATE_COOLDOWN,
+    DEFAULT_RATE_LIMIT,
+    SendPriority,
+)
 from .runtime import ManagedMCPRuntime, TransportUnavailable
 from .topics import DEFAULT_TOPICS, TopicMap
 
@@ -48,7 +53,7 @@ class _MCPRuntime(Protocol):
         subject: str,
         body: str,
         content_type: str,
-        priority: str = "normal",
+        priority: SendPriority = "normal",
         in_reply_to: str | None = None,
     ) -> None: ...
 
@@ -96,7 +101,7 @@ def create_mcp_app(runtime: _MCPRuntime) -> _MCPApp:
         subject: str,
         body: str,
         content_type: str = "text/plain",
-        priority: str = "normal",
+        priority: SendPriority = "normal",
         in_reply_to: str | None = None,
     ) -> str:
         """Send a message to another agent.

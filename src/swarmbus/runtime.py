@@ -9,7 +9,7 @@ import uuid
 from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, get_args
 
 import aiomqtt
 
@@ -20,6 +20,7 @@ from .message import (
     DEFAULT_RATE_COOLDOWN,
     DEFAULT_RATE_LIMIT,
     AgentMessage,
+    SendPriority,
     _validate_registered_agent_id,
     sanitize_field,
 )
@@ -785,9 +786,11 @@ class ManagedMCPRuntime:
         subject: str,
         body: str,
         content_type: str = "text/plain",
-        priority: str = "normal",
+        priority: SendPriority = "normal",
         in_reply_to: str | None = None,
     ) -> None:
+        if priority not in get_args(SendPriority):
+            raise ValueError("priority must be low, normal, or high")
         if self._client is None:
             raise self._transport_unavailable()
         hops = 0
@@ -934,25 +937,27 @@ class ManagedMCPRuntime:
                     except asyncio.TimeoutError:
                         break
 
-            try:
-                metadata = await self.store.pending_metadata(limit=max_messages)
-            except (OSError, sqlite3.Error) as exc:
-                self._last_store_error = exc
-                self._state = RuntimeState.STORE_DEGRADED
-                raise StoreUnavailable(
-                    f"swarmbus durable inbox is degraded: {exc}"
-                ) from exc
-            status = await self.runtime_status()
-            return {
-                "cursor": {
-                    "instance_id": self._inbox_instance_id,
-                    "generation": self._inbox_generation,
-                },
-                "reset": reset,
-                "runtime_state": status["state"],
-                "connected": status["connected"],
-                **metadata,
-            }
+            # Keep the generation observed before SQLite so a later change
+            # still wakes the controller on its next poll.
+            generation = self._inbox_generation
+
+        try:
+            metadata = await self.store.pending_metadata(limit=max_messages)
+        except (OSError, sqlite3.Error) as exc:
+            raise StoreUnavailable(
+                f"could not read swarmbus inbox metadata: {exc}"
+            ) from exc
+        status = await self.runtime_status()
+        return {
+            "cursor": {
+                "instance_id": self._inbox_instance_id,
+                "generation": generation,
+            },
+            "reset": reset,
+            "runtime_state": status["state"],
+            "connected": status["connected"],
+            **metadata,
+        }
 
     async def read_inbox(
         self,

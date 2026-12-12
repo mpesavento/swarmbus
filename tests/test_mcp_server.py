@@ -69,6 +69,23 @@ async def test_send_message_tool_calls_runtime():
 
 
 @pytest.mark.asyncio
+async def test_send_message_tool_rejects_unknown_priority_before_publish(tmp_path):
+    runtime = _directory_runtime(tmp_path)
+    runtime._client.publish = AsyncMock()
+    tool = create_mcp_app(runtime)._tool_fns["send_message"]
+
+    assert set(get_args(get_type_hints(tool)["priority"])) == {"low", "normal", "high"}
+    with pytest.raises(ValueError, match="priority must be low, normal, or high"):
+        await tool(to="wren", subject="hello", body="world", priority="other")
+    runtime._client.publish.assert_not_awaited()
+
+    await tool(to="wren", subject="hello", body="world", priority="low")
+    runtime._client.publish.assert_awaited_once()
+    wire = runtime._client.publish.await_args.args[1]
+    assert AgentMessage.from_json(wire).priority == "low"
+
+
+@pytest.mark.asyncio
 async def test_read_inbox_uses_runtime():
     runtime = _FakeRuntime()
     runtime.read_inbox.return_value = [{"id": "message-1"}]

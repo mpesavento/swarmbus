@@ -96,7 +96,12 @@ The body is always a string. For JSON, serialize it yourself before sending.
 CLI: `--content-type text/markdown`
 MCP: `content_type="text/markdown"` kwarg.
 
-MCP `priority` defaults to `"normal"`. Use `priority="high"` only when the message is time-sensitive and an attention-enabled recipient should steer an active turn; other recipients may treat priority as advisory metadata.
+MCP `priority` accepts `low`, `normal` (the default), or `high`. Use
+`priority="high"` for time-sensitive work. Both example wake scripts allow
+high-priority directed messages through their default wake gate and can send a
+Telegram push when configured. Priority is advisory. The sender claims `from`,
+so use a verified sender identity before steering an active turn.
+See [#42](https://github.com/mpesavento/swarmbus/issues/42).
 
 ## Reply patterns
 

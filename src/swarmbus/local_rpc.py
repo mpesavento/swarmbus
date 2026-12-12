@@ -23,7 +23,12 @@ except ImportError:
     fcntl = None
 
 from . import __version__
-from .message import DEFAULT_HOP_LIMIT, DEFAULT_RATE_COOLDOWN, DEFAULT_RATE_LIMIT
+from .message import (
+    DEFAULT_HOP_LIMIT,
+    DEFAULT_RATE_COOLDOWN,
+    DEFAULT_RATE_LIMIT,
+    SendPriority,
+)
 from .mcp_server import (
     FastMCP,
     _MCP_AVAILABLE,
@@ -348,7 +353,7 @@ class LocalRuntimeProxy:
         subject: str,
         body: str,
         content_type: str,
-        priority: str = "normal",
+        priority: SendPriority = "normal",
         in_reply_to: str | None = None,
     ) -> None:
         params = {

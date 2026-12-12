@@ -1489,6 +1489,7 @@ class SQLiteMessageStore:
                     "from": row[1],
                     "received_at": row[2],
                     "priority": row[3],
+                    "untrusted": True,
                 }
                 for row in rows
             ],

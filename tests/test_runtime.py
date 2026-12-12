@@ -1545,19 +1545,52 @@ async def test_inbox_state_ack_advances_generation_without_consuming_snapshot():
 
 
 @pytest.mark.asyncio
-async def test_inbox_state_surfaces_store_degradation():
+async def test_inbox_state_read_failure_leaves_runtime_usable():
     store = _FakeStore([])
+    pending_metadata = store.pending_metadata
     store.pending_metadata = AsyncMock(
-        side_effect=sqlite3.OperationalError("disk full")
+        side_effect=sqlite3.OperationalError("metadata unavailable")
     )
     runtime = _runtime(store)
+    state_before = runtime.state
 
-    with pytest.raises(StoreUnavailable, match="disk full"):
+    with pytest.raises(StoreUnavailable, match="metadata unavailable"):
         await runtime.inbox_state()
 
-    assert runtime.state is RuntimeState.STORE_DEGRADED
-    with pytest.raises(StoreUnavailable, match="disk full"):
-        await runtime.inbox_state()
+    assert runtime.state is state_before
+    store.pending_metadata = pending_metadata
+    assert (await runtime.inbox_state())["pending_count"] == 0
+
+
+@pytest.mark.asyncio
+async def test_inbox_state_releases_condition_before_reading_metadata():
+    store = _FakeStore([])
+    runtime = _runtime(store)
+    reading = asyncio.Event()
+    finish_read = asyncio.Event()
+    pending_metadata = store.pending_metadata
+
+    async def pause_metadata_read(limit):
+        reading.set()
+        await finish_read.wait()
+        return await pending_metadata(limit=limit)
+
+    store.pending_metadata = pause_metadata_read
+    reader = asyncio.create_task(runtime.inbox_state())
+    await reading.wait()
+    message = _message()
+    ack = _RecordingAck()
+    try:
+        assert not runtime._inbox_condition.locked()
+        await runtime._handle_message(_FakeMqttMessage(message), ack)
+    finally:
+        finish_read.set()
+        snapshot = await reader
+
+    assert snapshot["cursor"]["generation"] == 0
+    assert [row["id"] for row in snapshot["pending_messages"]] == [message.id]
+    next_snapshot = await runtime.inbox_state(cursor=snapshot["cursor"])
+    assert next_snapshot["cursor"]["generation"] == 1
 
 
 @pytest.mark.asyncio

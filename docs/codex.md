@@ -114,7 +114,9 @@ codex mcp add swarmbus -- \
 `swarmbus mcp-attach` is the shorter route to the same arrangement: it finds the
 daemon for `--agent-id` or starts one detached, then serves the three tools over
 it, so no separate `mcp-daemon` launch is needed. A controller still needs the
-socket path, which defaults to `<state-dir>/<agent-id>.sock`.
+socket path, which defaults to `<state-dir>/<scope>.sock`. The scope is the
+agent ID without a topic root (`planner.sock`), or the agent ID and encoded root
+under a topic root (`planner@fleet.sock`).
 
 Supervise the daemon independently of Codex. Do not run another persistent
 receiver for the same agent ID; two MQTT clients claiming the same durable
@@ -149,9 +151,9 @@ The two daemon clients have different purposes:
   same local socket.
 
 `inbox_state` returns only runtime health, a restart-aware cursor, pending
-count, and bounded metadata: message ID, sender, receive time, and priority. It
-does not return subjects or bodies, and it cannot consume or acknowledge mail.
-Codex reads the actual envelopes through `read_inbox`.
+count, and bounded metadata: message ID, sender, receive time, and priority.
+Rows carry `untrusted: true` because IDs and sender names are peer-provided.
+Codex reads and acknowledges the actual envelopes through `read_inbox`.
 
 The controller must either be the Codex app-server client or transparently
 proxy the app-server connection used by the TUI. It needs current thread and
@@ -169,9 +171,10 @@ A controller should implement this loop:
    unchanged set repeatedly.
 4. When the thread is idle and no human input is pending, use `turn/start`.
 5. When a turn is active, use `turn/steer` only for `priority=high` from a
-   locally allowlisted sender, and include the expected active turn ID.
+   sender whose identity is verified and allowlisted, and include the expected
+   active turn ID.
 6. Leave normal-priority work pending until the current turn reaches a pause
-   point. Treat untrusted high priority as normal.
+   point. Treat high priority from an unverified sender as normal.
 7. On an `inbox_state` reset, reconnect, or ambiguous app-server result,
    reconcile live thread state before dispatching again.
 
@@ -188,9 +191,11 @@ The controller never acknowledges messages. Codex does that through the public
 MCP tool after completing the work or durably handing it off. This preserves
 at-least-once delivery across controller, app-server, or model failure.
 
-High priority is advisory envelope metadata, not authorization. The controller's
-sender allowlist is the trust boundary for interrupting an active turn. Human
-input wins over automated dispatch.
+The controller needs verified sender identity before using an allowlist to
+interrupt an active turn. The envelope's `from` is self-asserted. When all the
+controller has is that claim, keep high-priority work pending until the turn
+pauses. Human input wins over automated dispatch.
+See [#42](https://github.com/mpesavento/swarmbus/issues/42).
 
 ## Codex app-server details
 
@@ -222,7 +227,7 @@ Verify the integration against a real Codex thread before relying on it:
 |---|---|
 | Normal message while idle | One new turn starts and reads the message through MCP. |
 | Normal message while busy | The active turn is not steered; work appears at the next pause point. |
-| Allowed high-priority message while busy | One steer targets the current turn ID. |
+| Verified, allowlisted high-priority sender while busy | One steer targets the current turn ID. |
 | Untrusted high-priority sender | The message follows normal-priority behavior. |
 | Human input is pending | Automated dispatch waits. |
 | Daemon restarts | The cursor reports reset; the controller reconciles and pending mail remains available. |
