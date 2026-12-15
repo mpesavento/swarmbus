@@ -49,6 +49,10 @@ def _directory_runtime(tmp_path) -> ManagedMCPRuntime:
 @pytest.mark.asyncio
 async def test_send_message_tool_calls_runtime():
     runtime = _FakeRuntime()
+    runtime.send_message.return_value = {
+        "message_id": "message-1",
+        "to": "wren",
+    }
     app = create_mcp_app(runtime)
 
     result = await app._tool_fns["send_message"](
@@ -57,7 +61,7 @@ async def test_send_message_tool_calls_runtime():
         body="world",
     )
 
-    assert result == "Sent to wren"
+    assert result == {"message_id": "message-1", "to": "wren"}
     runtime.send_message.assert_awaited_once_with(
         to="wren",
         subject="hello",
@@ -360,11 +364,20 @@ def test_read_inbox_description_names_untrusted_labels():
 @pytest.mark.asyncio
 async def test_send_message_tool_passes_in_reply_to():
     runtime = _FakeRuntime()
+    runtime.send_message.return_value = {
+        "message_id": "message-1",
+        "to": "wren",
+    }
     app = create_mcp_app(runtime)
     tool = app._tool_fns["send_message"]
     assert inspect.signature(tool).parameters["in_reply_to"].default is None
 
-    assert await tool(to="wren", subject="re", body="ok", in_reply_to="m-1") == "Sent to wren"
+    assert await tool(
+        to="wren",
+        subject="re",
+        body="ok",
+        in_reply_to="m-1",
+    ) == {"message_id": "message-1", "to": "wren"}
     runtime.send_message.assert_awaited_once_with(
         to="wren", subject="re", body="ok", content_type="text/plain",
         in_reply_to="m-1",

@@ -49,7 +49,7 @@ class _MCPRuntime(Protocol):
         body: str,
         content_type: str,
         in_reply_to: str | None = None,
-    ) -> None: ...
+    ) -> dict[str, str]: ...
 
     async def read_inbox(
         self,
@@ -88,12 +88,14 @@ def create_mcp_app(runtime: _MCPRuntime) -> _MCPApp:
         body: str,
         content_type: str = "text/plain",
         in_reply_to: str | None = None,
-    ) -> str:
-        """Send a message to another agent.
+    ) -> dict[str, str]:
+        """Publish a message for another agent.
 
-        When answering a message from read_inbox, pass its id as in_reply_to
-        so the reply carries the chain's hop count; without it the reply
-        starts a new chain.
+        Returns message_id and to for publication correlation. message_id
+        is the same envelope id used by read_inbox. When answering a
+        message from read_inbox, pass its id as in_reply_to so the reply
+        carries the chain's hop count; without it the reply starts a new
+        chain.
         """
         kwargs: dict[str, Any] = {
             "to": to,
@@ -103,8 +105,7 @@ def create_mcp_app(runtime: _MCPRuntime) -> _MCPApp:
         }
         if in_reply_to:
             kwargs["in_reply_to"] = in_reply_to
-        await runtime.send_message(**kwargs)
-        return f"Sent to {to}"
+        return await runtime.send_message(**kwargs)
 
     @app.tool(name="read_inbox")
     async def read_inbox(
