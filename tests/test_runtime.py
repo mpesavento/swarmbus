@@ -91,6 +91,22 @@ class _FakeStore:
         self.messages = remaining
         return acknowledged
 
+    async def pending_metadata(self, limit=1000):
+        messages = list(reversed(self.messages))[:limit]
+        return {
+            "pending_count": len(self.messages),
+            "pending_messages": [
+                {
+                    "id": message.id,
+                    "from": message.from_agent,
+                    "received_at": message.ts.isoformat(),
+                    "priority": message.priority,
+                }
+                for message in messages
+            ],
+            "truncated": len(self.messages) > len(messages),
+        }
+
 
 class _FakeMqttMessage:
     def __init__(self, msg):
@@ -462,12 +478,16 @@ async def test_read_inbox_quarantines_a_row_that_cannot_fit(tmp_path, monkeypatc
     for message in (first, second):
         await runtime.store.store(message, source_topic=runtime.topics.inbox("foo"))
 
+    initial_state = await runtime.inbox_state()
     rows = await runtime.store.read()
     budget = len(json.dumps(rows[1:], ensure_ascii=False, separators=(",", ":")).encode())
     monkeypatch.setattr("swarmbus.runtime.MAX_INBOX_PAGE_BYTES", budget)
 
     page = await runtime.read_inbox(max_messages=1)
     assert [row["id"] for row in page] == [second.id]
+    state = await runtime.inbox_state(cursor=initial_state["cursor"])
+    assert state["cursor"]["generation"] == initial_state["cursor"]["generation"] + 1
+    assert state["pending_count"] == 1
     assert [row["id"] for row in await runtime.store.read()] == [second.id]
     assert await runtime.store.pending_inbox_count() == 1
     with closing(sqlite3.connect(runtime.store.db_path)) as db:
@@ -659,6 +679,10 @@ async def test_background_connection_failure_is_recorded_and_stop_is_safe(caplog
     assert "managed MQTT runtime stopped: receiver exploded" in caplog.text
     assert runtime.state is RuntimeState.FATAL
     assert str(runtime.last_fatal_error) == "receiver exploded"
+    state = await runtime.inbox_state()
+    assert state["runtime_state"] == "fatal"
+    assert state["connected"] is False
+    assert state["cursor"]["generation"] >= 1
     with pytest.raises(RuntimeFatalError, match="receiver exploded"):
         await runtime.read_inbox()
     await runtime.stop()
@@ -683,6 +707,7 @@ async def test_unexpected_heartbeat_failure_is_fatal_and_stops_receiver():
     assert runtime.state is RuntimeState.FATAL
     assert str(runtime.last_fatal_error) == "heartbeat exploded"
     assert runtime._connection_task.cancelled()
+    assert (await runtime.inbox_state())["cursor"]["generation"] == 1
 
 
 @pytest.mark.asyncio
@@ -1447,10 +1472,234 @@ _DIRECTORY_OPERATIONS = (
     ),
 )
 _MESSAGING_OPERATIONS = frozenset(
-    {"send_message", "read_inbox", "ack_inbox", "watch_inbox"}
+    {"send_message", "read_inbox", "ack_inbox", "watch_inbox", "inbox_state"}
 )
 _LIFECYCLE_OPERATIONS = frozenset({"start", "wait_until_ready", "stop"})
 _HEALTH_OPERATIONS = frozenset({"runtime_status"})
+
+
+@pytest.mark.asyncio
+async def test_inbox_state_waits_for_generation_even_with_existing_pending():
+    events = []
+    store = _FakeStore(events)
+    first = _message()
+    store.messages.append(first)
+    runtime = _runtime(store)
+
+    initial = await runtime.inbox_state()
+    waiter = asyncio.create_task(
+        runtime.inbox_state(cursor=initial["cursor"], wait_seconds=1)
+    )
+    await asyncio.sleep(0)
+    assert waiter.done() is False
+
+    second = AgentMessage.create(
+        from_="sparrow",
+        to="foo",
+        subject="wake",
+        body="new body",
+        priority="high",
+    )
+    await runtime._handle_message(
+        _FakeMqttMessage(second),
+        _RecordingAck(events),
+    )
+    changed = await waiter
+
+    assert changed["cursor"]["generation"] == 1
+    assert changed["pending_count"] == 2
+    assert [item["id"] for item in changed["pending_messages"]] == [
+        second.id,
+        first.id,
+    ]
+    assert all(
+        "body" not in item and "subject" not in item
+        for item in changed["pending_messages"]
+    )
+
+
+@pytest.mark.asyncio
+async def test_inbox_state_wakes_all_concurrent_waiters():
+    runtime = _runtime(_FakeStore([]))
+    cursor = (await runtime.inbox_state())["cursor"]
+    waiters = [
+        asyncio.create_task(
+            runtime.inbox_state(cursor=cursor, wait_seconds=1)
+        )
+        for _ in range(3)
+    ]
+    await asyncio.sleep(0)
+
+    await runtime._handle_message(
+        _FakeMqttMessage(_message()),
+        _RecordingAck(),
+    )
+    states = await asyncio.gather(*waiters)
+
+    assert [state["cursor"]["generation"] for state in states] == [1, 1, 1]
+    assert all(state["pending_count"] == 1 for state in states)
+
+
+@pytest.mark.asyncio
+async def test_inbox_state_coalesces_a_burst_into_one_snapshot():
+    runtime = _runtime(_FakeStore([]))
+    cursor = (await runtime.inbox_state())["cursor"]
+    messages = [
+        AgentMessage.create(
+            from_=f"peer-{index}",
+            to="foo",
+            subject=f"message {index}",
+            body="work",
+        )
+        for index in range(3)
+    ]
+
+    for message in messages:
+        await runtime._handle_message(
+            _FakeMqttMessage(message),
+            _RecordingAck(),
+        )
+    state = await runtime.inbox_state(cursor=cursor)
+
+    assert state["cursor"]["generation"] == 3
+    assert state["pending_count"] == 3
+    assert {item["id"] for item in state["pending_messages"]} == {
+        message.id for message in messages
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "cursor",
+    [
+        "not-an-object",
+        {},
+        {"instance_id": "", "generation": 0},
+        {"instance_id": "runtime", "generation": -1},
+        {"instance_id": "runtime", "generation": True},
+    ],
+)
+async def test_inbox_state_rejects_invalid_cursors(cursor):
+    runtime = _runtime(_FakeStore([]))
+
+    with pytest.raises(ValueError, match="cursor"):
+        await runtime.inbox_state(cursor=cursor)
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "field"),
+    [
+        ({"max_messages": 0}, "max_messages"),
+        ({"max_messages": 1001}, "max_messages"),
+        ({"wait_seconds": 31}, "wait_seconds"),
+        ({"wait_seconds": float("nan")}, "wait_seconds"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_inbox_state_rejects_out_of_bounds_requests(kwargs, field):
+    runtime = _runtime(_FakeStore([]))
+
+    with pytest.raises(ValueError, match=field):
+        await runtime.inbox_state(**kwargs)
+
+
+@pytest.mark.asyncio
+async def test_inbox_state_bounds_serialized_metadata(tmp_path, monkeypatch):
+    runtime = ManagedMCPRuntime(agent_id="foo", state_path=tmp_path / "inbox.sqlite3")
+    for _ in range(2):
+        message = _message()
+        await runtime.store.store(message, source_topic=runtime.topics.inbox("foo"))
+
+    original = await runtime.inbox_state()
+    assert len(original["pending_messages"]) == 2
+    newest = original["pending_messages"][:1]
+    budget = len(json.dumps(newest, ensure_ascii=False, separators=(",", ":")).encode())
+    monkeypatch.setattr("swarmbus.runtime.MAX_INBOX_PAGE_BYTES", budget)
+
+    state = await runtime.inbox_state()
+    assert state["pending_messages"] == newest
+    assert state["pending_count"] == 2
+    assert state["truncated"]
+    assert await runtime.store.pending_inbox_count() == 2
+
+
+@pytest.mark.asyncio
+async def test_inbox_state_ack_advances_generation_without_consuming_snapshot():
+    store = _FakeStore([])
+    message = _message()
+    store.messages.append(message)
+    runtime = _runtime(store)
+
+    initial = await runtime.inbox_state()
+    assert initial["pending_count"] == 1
+    assert store.messages == [message]
+
+    assert await runtime.ack_inbox(message_ids=[message.id]) == 1
+    changed = await runtime.inbox_state(cursor=initial["cursor"])
+
+    assert changed["cursor"]["generation"] == 1
+    assert changed["pending_count"] == 0
+
+
+@pytest.mark.asyncio
+async def test_inbox_state_read_failure_leaves_runtime_usable():
+    store = _FakeStore([])
+    pending_metadata = store.pending_metadata
+    store.pending_metadata = AsyncMock(
+        side_effect=sqlite3.OperationalError("metadata unavailable")
+    )
+    runtime = _runtime(store)
+    state_before = runtime.state
+
+    with pytest.raises(StoreUnavailable, match="metadata unavailable"):
+        await runtime.inbox_state()
+
+    assert runtime.state is state_before
+    store.pending_metadata = pending_metadata
+    assert (await runtime.inbox_state())["pending_count"] == 0
+
+
+@pytest.mark.asyncio
+async def test_inbox_state_releases_condition_before_reading_metadata():
+    store = _FakeStore([])
+    runtime = _runtime(store)
+    reading = asyncio.Event()
+    finish_read = asyncio.Event()
+    pending_metadata = store.pending_metadata
+
+    async def pause_metadata_read(limit):
+        reading.set()
+        await finish_read.wait()
+        return await pending_metadata(limit=limit)
+
+    store.pending_metadata = pause_metadata_read
+    reader = asyncio.create_task(runtime.inbox_state())
+    await reading.wait()
+    message = _message()
+    ack = _RecordingAck()
+    try:
+        assert not runtime._inbox_condition.locked()
+        await runtime._handle_message(_FakeMqttMessage(message), ack)
+    finally:
+        finish_read.set()
+        snapshot = await reader
+
+    assert snapshot["cursor"]["generation"] == 0
+    assert [row["id"] for row in snapshot["pending_messages"]] == [message.id]
+    next_snapshot = await runtime.inbox_state(cursor=snapshot["cursor"])
+    assert next_snapshot["cursor"]["generation"] == 1
+
+
+@pytest.mark.asyncio
+async def test_inbox_state_rejects_stale_runtime_cursor_after_restart():
+    first = _runtime(_FakeStore([]))
+    cursor = (await first.inbox_state())["cursor"]
+    restarted = _runtime(_FakeStore([]))
+
+    state = await restarted.inbox_state(cursor=cursor, wait_seconds=10)
+
+    assert state["reset"] is True
+    assert state["cursor"]["instance_id"] != cursor["instance_id"]
 
 
 @pytest.mark.asyncio
