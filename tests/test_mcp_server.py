@@ -25,7 +25,9 @@ class _FakeRuntime:
     def __init__(self):
         self.send_message = AsyncMock()
         self.read_inbox = AsyncMock(return_value=[])
-        self.list_states = AsyncMock(return_value=[])
+        self.list_states_page = AsyncMock(
+            return_value={"items": [], "next_cursor": None}
+        )
         self.get_state = AsyncMock(return_value={})
         self.update_state = AsyncMock(return_value={})
 
@@ -125,9 +127,32 @@ async def test_read_inbox_supports_ack_only():
 
 
 @pytest.mark.asyncio
+async def test_read_inbox_enforces_the_page_limit_before_ack():
+    runtime = _FakeRuntime()
+    app = create_mcp_app(runtime)
+
+    await app._tool_fns["read_inbox"](max_messages=10)
+
+    with pytest.raises(ValueError, match="0..10"):
+        await app._tool_fns["read_inbox"](
+            ack_ids=["message-1"],
+            max_messages=11,
+        )
+
+    runtime.read_inbox.assert_awaited_once_with(
+        ack_ids=None,
+        max_messages=10,
+        wait_seconds=0.0,
+    )
+
+
+@pytest.mark.asyncio
 async def test_agent_state_consolidates_list_get_and_update_actions():
     runtime = _FakeRuntime()
-    runtime.list_states.return_value = [{"agent_id": "wren"}]
+    runtime.list_states_page.return_value = {
+        "items": [{"agent_id": "wren"}],
+        "next_cursor": "next-page",
+    }
     runtime.get_state.return_value = {"agent_id": "wren"}
     runtime.update_state.return_value = {"agent_id": "foo", "status": "working"}
     app = create_mcp_app(runtime)
@@ -136,6 +161,8 @@ async def test_agent_state_consolidates_list_get_and_update_actions():
         action="list",
         include_offline=True,
         lifecycle="transient",
+        limit=1,
+        cursor="current-page",
     )
     fetched = await app._tool_fns["agent_state"](
         action="get",
@@ -147,12 +174,17 @@ async def test_agent_state_consolidates_list_get_and_update_actions():
         capabilities=["development.files.write"],
     )
 
-    assert listed == [{"agent_id": "wren"}]
+    assert listed == {
+        "items": [{"agent_id": "wren"}],
+        "next_cursor": "next-page",
+    }
     assert fetched == {"agent_id": "wren"}
     assert updated["status"] == "working"
-    runtime.list_states.assert_awaited_once_with(
+    runtime.list_states_page.assert_awaited_once_with(
         include_offline=True,
         lifecycle="transient",
+        limit=1,
+        cursor="current-page",
     )
     runtime.get_state.assert_awaited_once_with("wren")
     runtime.update_state.assert_awaited_once_with(
@@ -167,9 +199,13 @@ async def test_agent_state_consolidates_list_get_and_update_actions():
     "kwargs",
     [
         {"action": "list", "agent_id": "wren"},
+        {"action": "list", "limit": 0},
+        {"action": "list", "limit": 101},
         {"action": "get"},
         {"action": "get", "agent_id": "wren", "include_offline": True},
+        {"action": "get", "agent_id": "wren", "cursor": "next"},
         {"action": "update", "agent_id": "wren", "status": "nope"},
+        {"action": "update", "status": "busy", "limit": 1},
         {"action": "update"},
         {"action": "unknown"},
     ],
@@ -246,7 +282,7 @@ async def test_agent_state_list_surfaces_transport_failure_to_the_caller(
 
     listed = await app._tool_fns["agent_state"](action="list")
 
-    assert [state["agent_id"] for state in listed] == ["wren"]
+    assert [state["agent_id"] for state in listed["items"]] == ["wren"]
 
     runtime._client = None
 

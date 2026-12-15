@@ -67,6 +67,9 @@ class _FakeRuntime:
         self.send_message = AsyncMock()
         self.read_inbox = AsyncMock(return_value=[])
         self.list_states = AsyncMock(return_value=[])
+        self.list_states_page = AsyncMock(
+            return_value={"items": [], "next_cursor": None}
+        )
         self.get_state = AsyncMock(return_value={})
         self.update_state = AsyncMock(return_value={})
 
@@ -207,6 +210,98 @@ async def test_inbox_wait_extends_response_timeout_past_wait_boundary():
         },
         response_timeout=35.0,
     )
+
+
+@pytest.mark.asyncio
+async def test_state_page_proxy_preserves_the_page_envelope():
+    proxy = LocalRuntimeProxy("/unused/runtime.sock")
+    proxy._call = AsyncMock(
+        return_value={
+            "items": [{"agent_id": "wren"}],
+            "next_cursor": "next-page",
+        }
+    )
+
+    result = await proxy.list_states_page(
+        include_offline=True,
+        lifecycle="named",
+        limit=25,
+        cursor="current-page",
+    )
+
+    assert result == {
+        "items": [{"agent_id": "wren"}],
+        "next_cursor": "next-page",
+    }
+    proxy._call.assert_awaited_once_with(
+        "list_states_page",
+        {
+            "include_offline": True,
+            "lifecycle": "named",
+            "limit": 25,
+            "cursor": "current-page",
+        },
+    )
+
+
+@pytest.mark.parametrize(
+    "result",
+    [
+        {"next_cursor": None},
+        {"items": [], "cursor": None},
+        {"items": "not-an-array", "next_cursor": None},
+        {"items": ["not-an-object"], "next_cursor": None},
+        {"items": [], "next_cursor": 1},
+    ],
+)
+@pytest.mark.asyncio
+async def test_state_page_proxy_rejects_malformed_envelopes(result):
+    proxy = LocalRuntimeProxy("/unused/runtime.sock")
+    proxy._call = AsyncMock(return_value=result)
+
+    with pytest.raises(
+        LocalRPCProtocolError,
+        match="must carry items and next_cursor",
+    ):
+        await proxy.list_states_page(
+            include_offline=False,
+            lifecycle=None,
+            limit=50,
+            cursor=None,
+        )
+
+
+@pytest.mark.asyncio
+async def test_directory_page_proxy_rejects_a_v1_daemon(tmp_path):
+    socket_path = tmp_path / "legacy.sock"
+    requests = []
+
+    async def v1_daemon(reader, writer):
+        try:
+            requests.append(await _read_frame(reader))
+            writer.write(_encode_frame({
+                "schema_version": 1,
+                "ok": False,
+                "error": {
+                    "code": "protocol_error",
+                    "message": "unsupported RPC schema_version",
+                },
+            }))
+            await writer.drain()
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    async with await asyncio.start_unix_server(v1_daemon, path=socket_path):
+        proxy = LocalRuntimeProxy(socket_path)
+        with pytest.raises(LocalRPCProtocolError, match="unsupported RPC response schema_version"):
+            await proxy.list_states_page(
+                include_offline=False, lifecycle=None, limit=50, cursor=None
+            )
+
+    assert len(requests) == 1
+    assert requests[0]["schema_version"] == 2
+    assert requests[0]["operation"] == "list_states_page"
 
 
 @pytest.mark.asyncio
@@ -957,6 +1052,9 @@ class Runtime:
 
     async def list_states(self, **kwargs):
         return []
+
+    async def list_states_page(self, **kwargs):
+        return {"items": [], "next_cursor": None}
 
     async def get_state(self, agent_id):
         return {"agent_id": agent_id}
