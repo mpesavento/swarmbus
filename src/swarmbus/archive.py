@@ -24,6 +24,7 @@ from .message import (
     DEFAULT_RATE_LIMIT,
     RATE_WINDOW,
     AgentMessage,
+    _compact_json_bytes,
     sanitize_field,
 )
 from .topics import BROADCAST_TOPIC, DEFAULT_TOPICS, TopicMap
@@ -290,23 +291,18 @@ class SQLiteMessageStore:
             parent.mkdir(parents=True, exist_ok=True)
             return
 
-        if parent.exists() or parent.is_symlink():
-            self._require_mode(
-                parent,
-                self._MANAGED_DIRECTORY_MODE,
-                "directory",
-            )
+        # Two daemons can start at once on a fresh host, so creation must not be
+        # a check-then-create: whoever loses the mkdir leaves the winner's
+        # directory (or one that already existed) exactly as it is, and the mode
+        # check below still runs on it.
+        try:
+            parent.mkdir(mode=self._MANAGED_DIRECTORY_MODE, parents=True)
+        except FileExistsError:
+            pass
         else:
-            parent.mkdir(
-                mode=self._MANAGED_DIRECTORY_MODE,
-                parents=True,
-            )
+            # The umask may have narrowed the mode mkdir was given.
             os.chmod(parent, self._MANAGED_DIRECTORY_MODE)
-            self._require_mode(
-                parent,
-                self._MANAGED_DIRECTORY_MODE,
-                "directory",
-            )
+        self._require_mode(parent, self._MANAGED_DIRECTORY_MODE, "directory")
 
         if self.db_path.exists() or self.db_path.is_symlink():
             self._require_mode(
@@ -1335,12 +1331,21 @@ class SQLiteMessageStore:
             ) as cursor:
                 return (await cursor.fetchone())[0]
 
-    async def read(self, max_messages: int = 10) -> list[dict]:
-        """Read valid unacknowledged rows and quarantine malformed rows."""
+    async def read(
+        self,
+        max_messages: int = 10,
+        *,
+        max_page_bytes: int | None = None,
+    ) -> list[dict]:
+        """Read pending rows, quarantining invalid rows and rows too large for a page."""
         if max_messages < 1:
             raise ValueError("max_messages must be at least 1")
+        if max_page_bytes is not None and max_page_bytes < 2:
+            raise ValueError("max_page_bytes must fit a JSON array")
         await self._ensure_open()
         messages: list[dict] = []
+        serialized_bytes = 2
+        page_full = False
         async with self._inbox_lock:
             async with self._connect() as db:
                 db.row_factory = aiosqlite.Row
@@ -1348,7 +1353,7 @@ class SQLiteMessageStore:
                 committed = False
                 try:
                     last_rowid = 0
-                    while len(messages) < max_messages:
+                    while not page_full and len(messages) < max_messages:
                         remaining = max_messages - len(messages)
                         async with db.execute(
                             f"""SELECT rowid AS inbox_rowid,
@@ -1376,11 +1381,14 @@ class SQLiteMessageStore:
                         for row in rows:
                             try:
                                 message = self._deserialize_row(row)
-                            except (
-                                ValidationError,
-                                json.JSONDecodeError,
-                                TypeError,
-                            ) as exc:
+                                row_bytes = 0
+                                if max_page_bytes is not None:
+                                    row_bytes = len(_compact_json_bytes(message))
+                                    if row_bytes + 2 > max_page_bytes:
+                                        raise ValueError(
+                                            "inbox row exceeds the serialized page limit"
+                                        )
+                            except (TypeError, ValueError) as exc:
                                 quarantined.append(
                                     (
                                         quarantine_time,
@@ -1389,7 +1397,15 @@ class SQLiteMessageStore:
                                     )
                                 )
                             else:
+                                added_bytes = row_bytes + (1 if messages else 0)
+                                if (
+                                    max_page_bytes is not None
+                                    and serialized_bytes + added_bytes > max_page_bytes
+                                ):
+                                    page_full = True
+                                    break
                                 messages.append(message)
+                                serialized_bytes += added_bytes
 
                         if quarantined:
                             await db.executemany(

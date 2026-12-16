@@ -149,7 +149,7 @@ Changing the root moves nothing. Under the new root the agent has a new state db
 
 ## Two-level topic address
 
-An agent whose id has the form `<a>__<b>` can put its topics at `<a>/<b>` instead of at `<a>__<b>`. Use it when many short-lived sessions share one broker login and the broker ACL has to tell them apart. The complete topic address is also its non-persistent MQTT client id, so Mosquitto's `%c` substitution can grant that session only its own topics; see "One login, many sessions" in [security.md](security.md#one-login-many-sessions).
+An agent whose id has the form `<a>__<b>` can put its topics at `<a>/<b>` instead of at `<a>__<b>`. Use it when many short-lived sessions share one broker login and the broker ACL has to tell them apart. A non-persistent session uses the address's second level (`<b>`) as its MQTT client id. Mosquitto's `%u` and `%c` substitutions can then grant that session only its own topics. See "One login, many sessions" in [security.md](security.md#one-login-many-sessions).
 
 | Topic | Default | With `--topic-address flock/wren` |
 |---|---|---|
