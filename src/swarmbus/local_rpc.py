@@ -27,6 +27,7 @@ from .message import (
     DEFAULT_HOP_LIMIT,
     DEFAULT_RATE_COOLDOWN,
     DEFAULT_RATE_LIMIT,
+    SendPriority,
     _compact_json_bytes,
 )
 from .mcp_server import (
@@ -37,10 +38,12 @@ from .mcp_server import (
     create_mcp_app,
 )
 from .runtime import (
+    MAX_INBOX_STATE_MESSAGES,
     PresenceRequiredError,
     RuntimeFatalError,
     StoreUnavailable,
     TransportUnavailable,
+    _validate_inbox_state_limits,
 )
 from .topics import DEFAULT_TOPICS, TopicMap
 
@@ -141,9 +144,10 @@ _DISPATCH_PARAMS: dict[str, frozenset[str]] = {
     "shutdown": frozenset(),
     "ping": frozenset(),
     "send_message": frozenset(
-        {"to", "subject", "body", "content_type", "in_reply_to"}
+        {"to", "subject", "body", "content_type", "in_reply_to", "priority"}
     ),
     "read_inbox": frozenset({"ack_ids", "max_messages", "wait_seconds"}),
+    "inbox_state": frozenset({"cursor", "wait_seconds", "max_messages"}),
     "list_states": frozenset({"include_offline", "lifecycle"}),
     "list_states_page": frozenset(
         {"include_offline", "lifecycle", "limit", "cursor"}
@@ -351,6 +355,7 @@ class LocalRuntimeProxy:
         subject: str,
         body: str,
         content_type: str,
+        priority: SendPriority = "normal",
         in_reply_to: str | None = None,
     ) -> dict[str, str]:
         params = {
@@ -359,6 +364,7 @@ class LocalRuntimeProxy:
             "body": body,
             "content_type": content_type,
             "in_reply_to": in_reply_to,
+            "priority": priority,
         }
         result = await self._call("send_message", params)
         if (
@@ -393,6 +399,30 @@ class LocalRuntimeProxy:
         )
         if not isinstance(result, list):
             raise LocalRPCProtocolError("read_inbox result must be an array")
+        return result
+
+    async def inbox_state(
+        self,
+        *,
+        cursor: dict[str, Any] | None = None,
+        wait_seconds: float = 0.0,
+        max_messages: int = MAX_INBOX_STATE_MESSAGES,
+    ) -> dict[str, Any]:
+        _validate_inbox_state_limits(max_messages, wait_seconds)
+        result = await self._call(
+            "inbox_state",
+            {
+                "cursor": cursor,
+                "wait_seconds": wait_seconds,
+                "max_messages": max_messages,
+            },
+            response_timeout=max(
+                _READ_TIMEOUT_SECONDS,
+                wait_seconds + _RESPONSE_MARGIN_SECONDS,
+            ),
+        )
+        if not isinstance(result, dict):
+            raise LocalRPCProtocolError("inbox_state result must be an object")
         return result
 
     async def list_states(
@@ -612,6 +642,25 @@ class LocalRuntimeDaemon:
             return _failure("permission_denied", "peer uid does not match")
         return None
 
+    async def _poll_inbox_state(self, params: dict[str, Any]) -> dict:
+        shutdown_requested = self._shutdown_requested
+        if shutdown_requested.is_set():
+            raise TransportUnavailable("local RPC daemon is stopping")
+
+        poll = asyncio.create_task(self.runtime.inbox_state(**params))
+        shutdown = asyncio.create_task(shutdown_requested.wait())
+        try:
+            done, _ = await asyncio.wait(
+                (poll, shutdown), return_when=asyncio.FIRST_COMPLETED,
+            )
+            if poll in done:
+                return poll.result()
+            raise TransportUnavailable("local RPC daemon is stopping")
+        finally:
+            poll.cancel()
+            shutdown.cancel()
+            await asyncio.gather(poll, shutdown, return_exceptions=True)
+
     async def _dispatch(self, operation: str, params: dict[str, Any]) -> Any:
         allowed = _DISPATCH_PARAMS.get(operation)
         if allowed is None:
@@ -636,6 +685,8 @@ class LocalRuntimeDaemon:
             return await self.runtime.send_message(**params)
         if operation == "read_inbox":
             return await self.runtime.read_inbox(**params)
+        if operation == "inbox_state":
+            return await self._poll_inbox_state(params)
         if operation == "list_states":
             return await self.runtime.list_states(**params)
         if operation == "list_states_page":
@@ -708,6 +759,8 @@ class LocalRuntimeDaemon:
             raise RuntimeError("local runtime daemon is already started")
         self._validate_parent()
         self._acquire_lock()
+        if self._shutdown_requested.is_set():
+            self._shutdown_requested = asyncio.Event()
         started = False
         try:
             self._remove_stale_socket()
@@ -737,6 +790,7 @@ class LocalRuntimeDaemon:
                 await self.stop()
 
     async def stop(self) -> None:
+        self.request_shutdown()
         if self._server is not None:
             self._server.close()
             await self._server.wait_closed()

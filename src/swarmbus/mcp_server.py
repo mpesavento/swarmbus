@@ -8,10 +8,16 @@ from typing import Any, AsyncIterator, Literal, Protocol
 import aiomqtt
 
 from .archive import state_db_path
-from .message import DEFAULT_HOP_LIMIT, DEFAULT_RATE_COOLDOWN, DEFAULT_RATE_LIMIT
+from .message import (
+    DEFAULT_HOP_LIMIT,
+    DEFAULT_RATE_COOLDOWN,
+    DEFAULT_RATE_LIMIT,
+    SendPriority,
+)
 from .registry import DEFAULT_STATE_PAGE_SIZE, MAX_STATE_PAGE_SIZE
 from .runtime import (
     MAX_INBOX_MESSAGES,
+    MAX_INBOX_STATE_MESSAGES,
     ManagedMCPRuntime,
     TransportUnavailable,
 )
@@ -53,6 +59,7 @@ class _MCPRuntime(Protocol):
         subject: str,
         body: str,
         content_type: str,
+        priority: SendPriority = "normal",
         in_reply_to: str | None = None,
     ) -> dict[str, str]: ...
 
@@ -63,6 +70,14 @@ class _MCPRuntime(Protocol):
         max_messages: int,
         wait_seconds: float,
     ) -> list[dict]: ...
+
+    async def inbox_state(
+        self,
+        *,
+        cursor: dict[str, Any] | None = None,
+        wait_seconds: float = 0.0,
+        max_messages: int = MAX_INBOX_STATE_MESSAGES,
+    ) -> dict[str, Any]: ...
 
     async def list_states_page(
         self,
@@ -94,10 +109,12 @@ def create_mcp_app(runtime: _MCPRuntime) -> _MCPApp:
         subject: str,
         body: str,
         content_type: str = "text/plain",
+        priority: SendPriority = "normal",
         in_reply_to: str | None = None,
     ) -> dict[str, str]:
         """Publish a message for another agent.
 
+        Priority is advisory metadata for attention-enabled recipients.
         Returns message_id and to for publication correlation. message_id
         is the same envelope id used by read_inbox. When answering a
         message from read_inbox, pass its id as in_reply_to so the reply
@@ -109,6 +126,7 @@ def create_mcp_app(runtime: _MCPRuntime) -> _MCPApp:
             "subject": subject,
             "body": body,
             "content_type": content_type,
+            "priority": priority,
         }
         if in_reply_to:
             kwargs["in_reply_to"] = in_reply_to

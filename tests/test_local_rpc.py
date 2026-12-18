@@ -4,6 +4,7 @@ import hashlib
 import inspect
 import json
 import os
+import re
 import signal
 import stat
 import struct
@@ -66,6 +67,17 @@ class _FakeRuntime:
         )
         self.send_message = AsyncMock()
         self.read_inbox = AsyncMock(return_value=[])
+        self.inbox_state = AsyncMock(
+            return_value={
+                "cursor": {"instance_id": "runtime-1", "generation": 0},
+                "reset": False,
+                "runtime_state": "connected",
+                "connected": True,
+                "pending_count": 0,
+                "pending_messages": [],
+                "truncated": False,
+            }
+        )
         self.list_states = AsyncMock(return_value=[])
         self.list_states_page = AsyncMock(
             return_value={"items": [], "next_cursor": None}
@@ -210,6 +222,57 @@ async def test_inbox_wait_extends_response_timeout_past_wait_boundary():
         },
         response_timeout=35.0,
     )
+
+
+@pytest.mark.asyncio
+async def test_inbox_state_round_trips_without_consuming_messages(tmp_path):
+    socket_path = tmp_path / "runtime.sock"
+    runtime = _FakeRuntime()
+    expected = {
+        "cursor": {"instance_id": "runtime-1", "generation": 3},
+        "reset": False,
+        "runtime_state": "connected",
+        "connected": True,
+        "pending_count": 1,
+        "pending_messages": [
+            {
+                "id": "message-1",
+                "from": "wren",
+                "received_at": "2026-11-06T00:00:00+00:00",
+                "priority": "high",
+            }
+        ],
+        "truncated": False,
+    }
+    runtime.inbox_state.return_value = expected
+    cursor = {"instance_id": "runtime-1", "generation": 2}
+
+    async with LocalRuntimeDaemon(runtime, socket_path):
+        proxy = LocalRuntimeProxy(socket_path)
+        result = await proxy.inbox_state(
+            cursor=cursor,
+            wait_seconds=12.0,
+            max_messages=25,
+        )
+
+    assert result == expected
+    runtime.inbox_state.assert_awaited_once_with(
+        cursor=cursor,
+        wait_seconds=12.0,
+        max_messages=25,
+    )
+    runtime.read_inbox.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_inbox_state_proxy_rejects_wait_above_rpc_limit():
+    proxy = LocalRuntimeProxy("/unused/runtime.sock")
+    proxy._call = AsyncMock()
+
+    with pytest.raises(ValueError, match="wait_seconds"):
+        await proxy.inbox_state(wait_seconds=31)
+
+    proxy._call.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -381,6 +444,47 @@ async def test_shutdown_is_acknowledged_before_daemon_stops(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_shutdown_cancels_abandoned_inbox_state_poll(tmp_path):
+    socket_path = tmp_path / "runtime.sock"
+    runtime = _FakeRuntime()
+    poll_started = asyncio.Event()
+    poll_cancelled = asyncio.Event()
+    release_poll = asyncio.Event()
+
+    async def wait_for_inbox_change(**params):
+        poll_started.set()
+        try:
+            await release_poll.wait()
+        except asyncio.CancelledError:
+            poll_cancelled.set()
+            raise
+        return runtime.inbox_state.return_value
+
+    runtime.inbox_state.side_effect = wait_for_inbox_change
+    async with LocalRuntimeDaemon(runtime, socket_path):
+        try:
+            _, writer = await asyncio.open_unix_connection(str(socket_path))
+            try:
+                writer.write(
+                    _encode_frame(_request("inbox_state", {"wait_seconds": 30}))
+                )
+                await writer.drain()
+                await asyncio.wait_for(poll_started.wait(), timeout=5)
+            finally:
+                writer.close()
+                await writer.wait_closed()
+
+            response = await _raw_call(socket_path, _request("shutdown", {}))
+            assert response["result"] == {"accepted": True}
+            await asyncio.wait_for(poll_cancelled.wait(), timeout=5)
+            runtime.stop.assert_not_awaited()
+        finally:
+            release_poll.set()
+
+    runtime.stop.assert_awaited_once_with()
+
+
+@pytest.mark.asyncio
 async def test_shutdown_rejects_a_different_peer_uid(tmp_path):
     socket_path = tmp_path / "runtime.sock"
     runtime = _FakeRuntime()
@@ -521,6 +625,23 @@ def test_dispatch_allowlists_name_only_real_runtime_parameters():
         assert allowed <= parameters, operation
 
 
+def test_every_dispatched_operation_is_allowlisted():
+    """The allowlist gate runs before dispatch, so a missing key is dead code.
+
+    The subset check above deliberately lets the allowlist lag the runtime
+    signature. The reverse was unguarded: an operation _dispatch handles but
+    _DISPATCH_PARAMS omits raises "unknown RPC operation" before reaching its
+    branch, with no test failing. That is how inbox_state arrived unreachable.
+    """
+    source = inspect.getsource(LocalRuntimeDaemon._dispatch)
+    dispatched = set(re.findall(r'operation == "([a-z_]+)"', source))
+
+    assert dispatched, "found no dispatch branches; this regex needs updating"
+    assert dispatched <= set(_DISPATCH_PARAMS), sorted(
+        dispatched - set(_DISPATCH_PARAMS)
+    )
+
+
 @pytest.mark.asyncio
 async def test_dispatch_refuses_a_parameter_outside_the_allowlist(tmp_path):
     socket_path = tmp_path / "runtime.sock"
@@ -623,29 +744,36 @@ async def test_send_message_dispatch_requires_current_rpc_schema(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_send_message_uses_the_existing_runtime_contract():
-    proxy = LocalRuntimeProxy("/unused/runtime.sock")
-    proxy._call = AsyncMock(
-        return_value={"message_id": "message-1", "to": "wren"}
-    )
+@pytest.mark.parametrize(
+    ("priority_args", "expected_priority"),
+    [({}, "normal"), ({"priority": "high"}, "high")],
+)
+async def test_send_message_round_trips_priority_and_result(
+    tmp_path, priority_args, expected_priority,
+):
+    socket_path = tmp_path / "runtime.sock"
+    runtime = _FakeRuntime()
+    received_result = {"message_id": "message-1", "to": "wren"}
+    runtime.send_message.return_value = received_result
 
-    result = await proxy.send_message(
+    async with LocalRuntimeDaemon(runtime, socket_path):
+        proxy = LocalRuntimeProxy(socket_path)
+        result = await proxy.send_message(
+            to="wren",
+            subject="hello",
+            body="world",
+            content_type="text/plain",
+            **priority_args,
+        )
+
+    assert result == received_result
+    runtime.send_message.assert_awaited_once_with(
         to="wren",
         subject="hello",
         body="world",
         content_type="text/plain",
-    )
-
-    assert result == {"message_id": "message-1", "to": "wren"}
-    proxy._call.assert_awaited_once_with(
-        "send_message",
-        {
-            "to": "wren",
-            "subject": "hello",
-            "body": "world",
-            "content_type": "text/plain",
-            "in_reply_to": None,
-        },
+        in_reply_to=None,
+        priority=expected_priority,
     )
 
 
@@ -698,6 +826,7 @@ async def test_ambiguous_mutation_is_not_retried(tmp_path):
         body="world",
         content_type="text/plain",
         in_reply_to=None,
+        priority="normal",
     )
 
 
