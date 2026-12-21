@@ -187,6 +187,82 @@ sender_registry_observed_at, sender_started_at_observed,
 sender_capabilities_observed
 """
 
+
+def _parse_receipt_time(value: object) -> datetime | None:
+    """An inbox row's received_at as aware UTC, or None when it cannot be trusted."""
+    if not isinstance(value, str):
+        return None
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return None
+    return parsed.astimezone(timezone.utc)
+
+
+async def _scan_inbox_gauge(db: aiosqlite.Connection, now: datetime) -> dict:
+    """Depth and oldest receipt time of the deliverable inbox rows on `db`.
+
+    One statement, so depth and age describe one snapshot, streamed so
+    memory stays flat as depth grows. A row the reader would quarantine on
+    decode still counts until it is read. Age is ``unknown`` when any
+    deliverable row's receipt time is unparseable, naive or later than now:
+    that row could be the oldest, and no age is better than a wrong or
+    negative one.
+    """
+    depth = 0
+    oldest: datetime | None = None
+    established = True
+    async with db.execute(
+        """SELECT received_at FROM inbox_messages
+           WHERE acknowledged_at IS NULL
+             AND NOT EXISTS (
+                 SELECT 1
+                 FROM inbox_message_quarantine
+                 WHERE message_id = inbox_messages.id
+             )"""
+    ) as cursor:
+        async for (received_at,) in cursor:
+            depth += 1
+            received = _parse_receipt_time(received_at)
+            if received is None or received > now:
+                established = False
+            elif oldest is None or received < oldest:
+                oldest = received
+    if depth == 0:
+        age = "empty"
+    elif established:
+        age = "known"
+    else:
+        age = "unknown"
+    known = age == "known"
+    return {
+        "depth": depth,
+        "age": age,
+        "oldest_received_at": oldest.isoformat() if known else None,
+        "oldest_age_seconds": (now - oldest).total_seconds() if known else None,
+    }
+
+
+async def read_only_inbox_gauge(
+    db_path: str | Path,
+    *,
+    clock: Callable[[], float] = time.time,
+) -> dict:
+    """``SQLiteMessageStore.inbox_gauge`` of an existing state db, opened read-only.
+
+    No schema setup, migration, WAL switch or prune, so a reader that must
+    not write a runtime's state can still look at it. A db this version
+    cannot read raises ``sqlite3.Error`` instead of being upgraded.
+    """
+    uri = f"{Path(db_path).expanduser().absolute().as_uri()}?mode=ro"
+    async with aiosqlite.connect(uri, uri=True) as db:
+        return await _scan_inbox_gauge(
+            db, datetime.fromtimestamp(clock(), timezone.utc)
+        )
+
+
 _INBOX_V1_TO_V2 = (
     """ALTER TABLE inbox_messages
        ADD COLUMN sender_lifecycle_observed TEXT NOT NULL DEFAULT 'unknown'""",
@@ -1519,6 +1595,14 @@ class SQLiteMessageStore:
             ],
             "truncated": pending_count > len(rows),
         }
+
+    async def inbox_gauge(self) -> dict:
+        """Depth and oldest receipt time of the deliverable inbox; consumes nothing."""
+        await self._ensure_open()
+        async with self._connect() as db:
+            return await _scan_inbox_gauge(
+                db, datetime.fromtimestamp(self._clock(), timezone.utc)
+            )
 
     async def ack(self, message_ids: list[str]) -> int:
         """Acknowledge messages after the caller has durably handled them."""

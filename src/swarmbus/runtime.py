@@ -1053,6 +1053,47 @@ class ManagedMCPRuntime:
             "truncated": metadata["pending_count"] > len(messages),
         }
 
+    def _startup_replay_quiet(self) -> bool:
+        """Whether startup replay has gone quiet, judged now rather than waited for."""
+        if self._replay_settled:
+            return True
+        if self._replay_activity_at is None:
+            return False
+        return (
+            asyncio.get_running_loop().time()
+            >= self._replay_activity_at + _REPLAY_SETTLE_SECONDS
+        )
+
+    async def inbox_gauge(self) -> dict:
+        """Non-consuming inbox depth and age, and whether they are the whole picture.
+
+        ``complete`` is true only while connected with startup replay quiet.
+        Before that the broker may still hold messages the store has not
+        seen, so a small depth is not evidence of a drained inbox. The
+        result names this runtime's agent id and topic root so a caller that
+        found it by socket path can check it reached the inbox it meant.
+        """
+        if (
+            self._state is RuntimeState.STORE_DEGRADED
+            and self._last_store_error is not None
+        ):
+            raise self._transport_unavailable()
+        try:
+            gauge = await self.store.inbox_gauge()
+        except (OSError, sqlite3.Error) as exc:
+            raise StoreUnavailable(
+                f"could not read swarmbus inbox gauge: {exc}"
+            ) from exc
+        status = await self.runtime_status()
+        return {
+            "agent_id": self.agent_id,
+            "topic_root": self.topics.root,
+            **gauge,
+            "complete": status["ready"] and self._startup_replay_quiet(),
+            "runtime_state": status["state"],
+            "connected": status["connected"],
+        }
+
     async def read_inbox(
         self,
         *,

@@ -227,6 +227,8 @@ The first session starts the daemon and later sessions attach with no second bro
 
 The versioned local RPC protocol also exposes a controller-only `inbox_state` operation; it is not an MCP tool visible to the model. Controllers can wait on a restart-aware generation cursor and receive transport health plus bounded pending metadata (`id`, sender, receipt time, and priority) without reading subjects or bodies, acknowledging messages, or consuming the inbox.
 
+`swarmbus inbox-gauge --agent-id <id> [--json] [--runtime-only]` reports inbox depth and the age of the oldest unacknowledged message, for a person or a metrics collector. It asks the running daemon through a second controller-only operation, `inbox_gauge`, and never starts one. Depth and oldest receipt time come from one SQLite snapshot. `complete` is true only while the daemon is connected and its startup replay has gone quiet, and false when the daemon on the socket reports another agent id or topic root. `age` is `unknown`, never negative, when a pending message's receipt time cannot be trusted. With no daemon answering, the state db is opened read-only and reported with `complete: null`; `--runtime-only` skips that read. Nothing is acknowledged, quarantined, replayed or migrated, and the command exits 0 whenever it prints a report.
+
 Without `--persistent`, messages received while the runtime is running still survive process restarts in SQLite, but the broker does not queue messages sent while it is offline.
 
 #### Choosing how a Claude Code session receives

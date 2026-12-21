@@ -18,6 +18,7 @@ from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
 import swarmbus
+from swarmbus.archive import SQLiteMessageStore, state_db_path
 from swarmbus.cli import main
 from swarmbus.local_rpc import (
     MAX_FRAME_BYTES,
@@ -42,13 +43,27 @@ from swarmbus.message import (
     DEFAULT_HOP_LIMIT,
     DEFAULT_RATE_COOLDOWN,
     DEFAULT_RATE_LIMIT,
+    AgentMessage,
 )
 from swarmbus.runtime import (
     ManagedMCPRuntime,
     RuntimeFatalError,
+    StoreUnavailable,
     TransportUnavailable,
 )
 from swarmbus.topics import TopicMap
+
+
+_GAUGE_IDENTITY = {"agent_id": "loom", "topic_root": ""}
+_GAUGE = {
+    "depth": 2,
+    "age": "known",
+    "oldest_received_at": "2026-12-20T17:00:00+00:00",
+    "oldest_age_seconds": 7200.0,
+    "complete": True,
+    "runtime_state": "connected",
+    "connected": True,
+}
 
 
 class _FakeRuntime:
@@ -77,6 +92,9 @@ class _FakeRuntime:
                 "pending_messages": [],
                 "truncated": False,
             }
+        )
+        self.inbox_gauge = AsyncMock(
+            return_value={**_GAUGE_IDENTITY, **_GAUGE}
         )
         self.list_states = AsyncMock(return_value=[])
         self.list_states_page = AsyncMock(
@@ -273,6 +291,131 @@ async def test_inbox_state_proxy_rejects_wait_above_rpc_limit():
         await proxy.inbox_state(wait_seconds=31)
 
     proxy._call.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_inbox_gauge_round_trips_without_touching_the_inbox(tmp_path):
+    socket_path = tmp_path / "runtime.sock"
+    runtime = _FakeRuntime()
+
+    async with LocalRuntimeDaemon(runtime, socket_path):
+        result = await LocalRuntimeProxy(socket_path).inbox_gauge()
+
+    assert result == {**_GAUGE_IDENTITY, **_GAUGE}
+    runtime.inbox_gauge.assert_awaited_once_with()
+    runtime.read_inbox.assert_not_awaited()
+    runtime.inbox_state.assert_not_awaited()
+
+
+def _gauge_cli(state_dir, *args):
+    return CliRunner().invoke(
+        main,
+        ["inbox-gauge", "--agent-id", "loom", "--state-dir", str(state_dir), *args],
+    )
+
+
+@pytest.mark.asyncio
+async def test_inbox_gauge_cli_reports_the_running_daemon(tmp_path):
+    runtime = _FakeRuntime()
+
+    async with LocalRuntimeDaemon(runtime, tmp_path / "loom.sock"):
+        result = await asyncio.to_thread(_gauge_cli, tmp_path, "--json")
+
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.output) == {
+        "agent_id": "loom",
+        "topic_root": TopicMap().root,
+        "source": "runtime",
+        **_GAUGE,
+        "error": None,
+    }
+
+
+@pytest.mark.asyncio
+async def test_inbox_gauge_cli_reports_a_runtime_failure_without_numbers(tmp_path):
+    runtime = _FakeRuntime()
+    runtime.inbox_gauge.side_effect = StoreUnavailable(
+        "swarmbus durable inbox is degraded: disk full"
+    )
+
+    async with LocalRuntimeDaemon(runtime, tmp_path / "loom.sock"):
+        result = await asyncio.to_thread(_gauge_cli, tmp_path, "--json")
+
+    assert result.exit_code == 0, result.output
+    report = json.loads(result.output)
+    assert (report["source"], report["complete"], report["depth"]) == (
+        "runtime", False, None,
+    )
+    assert report["oldest_age_seconds"] is None
+    assert "disk full" in report["error"]
+
+
+def _stored_state_db(state_dir):
+    db = state_db_path(state_dir, "loom")
+    message = AgentMessage.create(from_="wren", to="loom", subject="s", body="b")
+    asyncio.run(
+        SQLiteMessageStore(db).store(message, source_topic="agents/loom/inbox")
+    )
+    return db
+
+
+def test_inbox_gauge_cli_reads_the_state_db_without_claiming_completeness(tmp_path):
+    db = _stored_state_db(tmp_path)
+    before = db.read_bytes()
+
+    result = _gauge_cli(tmp_path, "--json")
+
+    assert result.exit_code == 0, result.output
+    report = json.loads(result.output)
+    assert (report["source"], report["complete"], report["depth"], report["age"]) == (
+        "state-db", None, 1, "known",
+    )
+    assert (report["runtime_state"], report["connected"], report["error"]) == (
+        None, None, None,
+    )
+    assert db.read_bytes() == before
+
+
+def test_inbox_gauge_cli_runtime_only_never_touches_the_state_db(tmp_path):
+    db = _stored_state_db(tmp_path)
+    before = (sorted(tmp_path.iterdir()), db.read_bytes())
+
+    result = _gauge_cli(tmp_path, "--json", "--runtime-only")
+
+    assert result.exit_code == 0, result.output
+    report = json.loads(result.output)
+    assert (report["source"], report["complete"], report["depth"]) == (
+        "none", None, None,
+    )
+    assert report["error"].startswith("no runtime answers at ")
+    assert (sorted(tmp_path.iterdir()), db.read_bytes()) == before
+
+
+@pytest.mark.asyncio
+async def test_inbox_gauge_cli_refuses_a_daemon_serving_another_agent(tmp_path):
+    runtime = _FakeRuntime()
+    runtime.inbox_gauge.return_value = {
+        **_GAUGE_IDENTITY, **_GAUGE, "agent_id": "wren",
+    }
+
+    async with LocalRuntimeDaemon(runtime, tmp_path / "loom.sock"):
+        result = await asyncio.to_thread(_gauge_cli, tmp_path, "--json")
+
+    assert result.exit_code == 0, result.output
+    report = json.loads(result.output)
+    assert (report["agent_id"], report["source"], report["complete"]) == (
+        "loom", "runtime", False,
+    )
+    assert (report["depth"], report["oldest_age_seconds"]) == (None, None)
+    assert "serves agent wren" in report["error"]
+
+
+def test_inbox_gauge_cli_without_a_runtime_or_state_db_creates_nothing(tmp_path):
+    result = _gauge_cli(tmp_path)
+
+    assert result.exit_code == 0, result.output
+    assert "loom: unavailable (none): no runtime answers at" in result.output
+    assert list(tmp_path.iterdir()) == []
 
 
 @pytest.mark.asyncio
