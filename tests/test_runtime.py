@@ -1472,7 +1472,8 @@ _DIRECTORY_OPERATIONS = (
     ),
 )
 _MESSAGING_OPERATIONS = frozenset(
-    {"send_message", "read_inbox", "ack_inbox", "watch_inbox", "inbox_state"}
+    {"send_message", "read_inbox", "ack_inbox", "watch_inbox", "inbox_state",
+     "inbox_gauge"}
 )
 _LIFECYCLE_OPERATIONS = frozenset({"start", "wait_until_ready", "stop"})
 _HEALTH_OPERATIONS = frozenset({"runtime_status"})
@@ -1700,6 +1701,99 @@ async def test_inbox_state_rejects_stale_runtime_cursor_after_restart():
 
     assert state["reset"] is True
     assert state["cursor"]["instance_id"] != cursor["instance_id"]
+
+
+def _gauge_runtime(tmp_path, **kwargs):
+    return ManagedMCPRuntime(
+        agent_id="foo", state_path=tmp_path / "inbox.sqlite3", **kwargs,
+    )
+
+
+@pytest.mark.asyncio
+async def test_inbox_gauge_is_complete_only_while_connected(tmp_path):
+    runtime = _gauge_runtime(tmp_path)
+    message = _message()
+    await runtime.store.store(message, source_topic=runtime.topics.inbox("foo"))
+
+    disconnected = await runtime.inbox_gauge()
+    runtime._client = _FakeClient()
+    runtime._state = RuntimeState.CONNECTED
+    connected = await runtime.inbox_gauge()
+
+    assert (disconnected["depth"], disconnected["complete"]) == (1, False)
+    assert disconnected["connected"] is False
+    assert (connected["depth"], connected["age"], connected["complete"]) == (
+        1, "known", True,
+    )
+    assert connected["runtime_state"] == "connected"
+    assert (connected["agent_id"], connected["topic_root"]) == ("foo", "")
+    assert [row["id"] for row in await runtime.store.read()] == [message.id]
+
+
+@pytest.mark.asyncio
+async def test_inbox_gauge_names_the_root_the_runtime_serves(tmp_path):
+    runtime = _gauge_runtime(tmp_path, topics=TopicMap(root="fleet"))
+
+    gauge = await runtime.inbox_gauge()
+
+    assert (gauge["agent_id"], gauge["topic_root"]) == ("foo", "fleet")
+
+
+@pytest.mark.asyncio
+async def test_inbox_gauge_is_incomplete_until_startup_replay_goes_quiet(
+    tmp_path, monkeypatch,
+):
+    monkeypatch.setattr("swarmbus.runtime._REPLAY_SETTLE_SECONDS", 3600.0)
+    runtime = _gauge_runtime(tmp_path, persistent=True, presence=True)
+    runtime._client = _FakeClient()
+    runtime._state = RuntimeState.CONNECTED
+    runtime._replay_settled = False
+    now = asyncio.get_running_loop().time()
+
+    runtime._replay_activity_at = now
+    replaying = await runtime.inbox_gauge()
+    runtime._replay_activity_at = now - 7200.0
+    quiet = await runtime.inbox_gauge()
+
+    assert (replaying["depth"], replaying["age"], replaying["complete"]) == (
+        0, "empty", False,
+    )
+    assert quiet["complete"] is True
+
+
+@pytest.mark.asyncio
+async def test_inbox_gauge_after_a_fatal_receiver_error_is_incomplete(tmp_path):
+    runtime = _gauge_runtime(tmp_path)
+    runtime._record_fatal(RuntimeError("receiver exploded"))
+
+    gauge = await runtime.inbox_gauge()
+
+    assert (gauge["depth"], gauge["complete"], gauge["runtime_state"]) == (
+        0, False, "fatal",
+    )
+
+
+@pytest.mark.asyncio
+async def test_inbox_gauge_reports_no_numbers_when_the_store_fails(
+    tmp_path, monkeypatch,
+):
+    runtime = _gauge_runtime(tmp_path)
+    runtime._client = _FakeClient()
+    runtime._state = RuntimeState.CONNECTED
+    monkeypatch.setattr(
+        runtime.store,
+        "inbox_gauge",
+        AsyncMock(side_effect=sqlite3.OperationalError("disk I/O error")),
+    )
+
+    with pytest.raises(StoreUnavailable, match="disk I/O error"):
+        await runtime.inbox_gauge()
+    assert runtime.state is RuntimeState.CONNECTED
+
+    runtime._state = RuntimeState.STORE_DEGRADED
+    runtime._last_store_error = sqlite3.OperationalError("disk full")
+    with pytest.raises(StoreUnavailable, match="disk full"):
+        await runtime.inbox_gauge()
 
 
 @pytest.mark.asyncio

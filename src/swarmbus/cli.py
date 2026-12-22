@@ -17,7 +17,7 @@ import aiomqtt
 import click
 from pydantic import ValidationError
 
-from .archive import SQLiteMessageStore, state_db_path
+from .archive import SQLiteMessageStore, read_only_inbox_gauge, state_db_path
 from .bus import DEFAULT_OUTBOX_KEEP, DEFAULT_OUTBOX_MAX_BYTES, AgentBus
 from .config import ConfigError, LoadedConfig, load_config
 from .handlers.file_bridge import FileBridgeHandler
@@ -32,6 +32,7 @@ from .local_rpc import (
     daemon_settings,
     ensure_daemon,
     probe_daemon,
+    query_inbox_gauge,
     run_mcp_daemon,
     run_mcp_proxy,
 )
@@ -46,6 +47,7 @@ from .message import (
     frame_body,
     sanitize_field,
 )
+from .runtime import RuntimeFatalError, StoreUnavailable, TransportUnavailable
 from .topics import (
     DEFAULT_TOPICS,
     UNIT_PREFIX,
@@ -2587,6 +2589,149 @@ def mcp_attach(
     except (LocalRPCDaemonMismatch, LocalRPCStartTimeout, LocalRPCError) as exc:
         raise click.ClickException(str(exc)) from exc
     run_mcp_proxy(str(socket))
+
+
+_INBOX_GAUGE_FIELDS = ("depth", "age", "oldest_received_at", "oldest_age_seconds")
+
+
+def _inbox_gauge_line(report: dict) -> str:
+    agent = report["agent_id"]
+    if report["depth"] is None:
+        return f"[swarmbus] {agent}: unavailable ({report['source']}): {report['error']}"
+    if report["age"] == "known":
+        age = (
+            f"oldest received {report['oldest_received_at']} "
+            f"({report['oldest_age_seconds']:.0f}s ago)"
+        )
+    elif report["age"] == "unknown":
+        age = "oldest receipt time unknown"
+    else:
+        age = "nothing pending"
+    completeness = {True: "complete", False: "incomplete", None: "completeness unknown"}
+    return (
+        f"[swarmbus] {agent}: {report['depth']} pending; {age}; "
+        f"{completeness[report['complete']]} (from {report['source']})"
+    )
+
+
+@main.command("inbox-gauge")
+@click.option("--agent-id", required=True, help="Agent id whose inbox to measure.")
+@_state_dir_option
+@click.option(
+    "--socket",
+    "socket_path",
+    default=None,
+    type=click.Path(dir_okay=False, path_type=str),
+    help="Socket of the running mcp-daemon. Default: <state-dir>/<agent-id>.sock, "
+         "or <state-dir>/<agent-id>@<topic-root>.sock under a root",
+)
+@click.option("--json", "as_json", is_flag=True, help="Emit JSON (default: one line).")
+@click.option(
+    "--runtime-only",
+    is_flag=True,
+    help="Never read the state db: with no daemon answering, report nothing.",
+)
+@_topic_root_option
+def inbox_gauge(
+    agent_id: str,
+    state_dir: str,
+    socket_path: str | None,
+    as_json: bool,
+    runtime_only: bool,
+    topic_root: str,
+) -> None:
+    """Report how many inbox messages wait unacknowledged and how old the oldest is.
+
+    Asks the running mcp-daemon for --agent-id and never starts one. Only
+    that answer can say whether the count is the whole picture: `complete`
+    is true while the daemon is connected and its startup replay has gone
+    quiet, and false when the daemon on the socket serves another agent id
+    or topic root. When no daemon answers, the state db is opened read-only
+    for diagnosis with `complete` null, since a stopped runtime cannot know
+    what the broker still holds; --runtime-only skips that read. Nothing is
+    acknowledged, quarantined, replayed or migrated.
+
+    `age` is `empty`, `known`, or `unknown` when a pending message's receipt
+    time cannot be trusted; `depth` is reported either way. Exits 0 whenever
+    a report is printed: read `source`, `complete` and `error`, not the exit
+    status.
+
+    \b
+    swarmbus inbox-gauge --agent-id planner
+    swarmbus inbox-gauge --agent-id planner --json --runtime-only
+    """
+    try:
+        _validate_agent_id(agent_id)
+    except ValueError as exc:
+        raise click.BadParameter(str(exc), param_hint="--agent-id")
+    topics = TopicMap(root=topic_root)
+    socket = (
+        Path(socket_path).expanduser().absolute()
+        if socket_path
+        else Path(state_dir).expanduser().absolute()
+        / f"{topics.agent_scope(agent_id)}.sock"
+    )
+    report: dict = {
+        "agent_id": agent_id,
+        "topic_root": topics.root,
+        "source": "none",
+        "complete": None,
+        "runtime_state": None,
+        "connected": None,
+        **dict.fromkeys(_INBOX_GAUGE_FIELDS),
+        "error": None,
+    }
+    try:
+        gauge = query_inbox_gauge(socket)
+    except (
+        LocalRPCError,
+        RuntimeFatalError,
+        StoreUnavailable,
+        TransportUnavailable,
+    ) as exc:
+        report.update(source="runtime", complete=False, error=sanitize_field(exc))
+    else:
+        if gauge is not None:
+            report["source"] = "runtime"
+            served_agent = gauge.get("agent_id")
+            served_root = gauge.get("topic_root")
+            if served_agent != agent_id or served_root != topics.root:
+                report.update(
+                    complete=False,
+                    error=(
+                        f"the daemon at {socket} serves agent "
+                        f"{sanitize_field(str(served_agent))} on root "
+                        f"{_root_label(served_root if isinstance(served_root, str) else None)}"
+                        f", not {agent_id} on root {_root_label(topics.root)}"
+                    ),
+                )
+            else:
+                for key in (
+                    *_INBOX_GAUGE_FIELDS, "complete", "runtime_state", "connected",
+                ):
+                    report[key] = gauge.get(key)
+        elif runtime_only:
+            report["error"] = f"no runtime answers at {socket}"
+        else:
+            db = state_db_path(state_dir, agent_id, topics)
+            if not db.exists():
+                report["error"] = (
+                    f"no runtime answers at {socket} and there is no state db at {db}"
+                )
+            else:
+                report["source"] = "state-db"
+                try:
+                    gauge = asyncio.run(read_only_inbox_gauge(db))
+                except (OSError, sqlite3.Error) as exc:
+                    report["error"] = f"cannot read {db}: {sanitize_field(exc)}"
+                else:
+                    for key in _INBOX_GAUGE_FIELDS:
+                        report[key] = gauge[key]
+
+    if as_json:
+        click.echo(json.dumps(report, indent=2))
+    else:
+        click.echo(_inbox_gauge_line(report))
 
 
 @main.command()

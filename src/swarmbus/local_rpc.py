@@ -148,6 +148,7 @@ _DISPATCH_PARAMS: dict[str, frozenset[str]] = {
     ),
     "read_inbox": frozenset({"ack_ids", "max_messages", "wait_seconds"}),
     "inbox_state": frozenset({"cursor", "wait_seconds", "max_messages"}),
+    "inbox_gauge": frozenset(),
     "list_states": frozenset({"include_offline", "lifecycle"}),
     "list_states_page": frozenset(
         {"include_offline", "lifecycle", "limit", "cursor"}
@@ -283,6 +284,8 @@ def _remote_error(error: Any) -> Exception:
 
 class _LocalRuntime(_MCPRuntime, Protocol):
     async def runtime_status(self) -> dict[str, Any]: ...
+
+    async def inbox_gauge(self) -> dict[str, Any]: ...
 
 
 class LocalRuntimeProxy:
@@ -423,6 +426,12 @@ class LocalRuntimeProxy:
         )
         if not isinstance(result, dict):
             raise LocalRPCProtocolError("inbox_state result must be an object")
+        return result
+
+    async def inbox_gauge(self) -> dict[str, Any]:
+        result = await self._call("inbox_gauge", {})
+        if not isinstance(result, dict):
+            raise LocalRPCProtocolError("inbox_gauge result must be an object")
         return result
 
     async def list_states(
@@ -687,6 +696,8 @@ class LocalRuntimeDaemon:
             return await self.runtime.read_inbox(**params)
         if operation == "inbox_state":
             return await self._poll_inbox_state(params)
+        if operation == "inbox_gauge":
+            return await self.runtime.inbox_gauge()
         if operation == "list_states":
             return await self.runtime.list_states(**params)
         if operation == "list_states_page":
@@ -900,6 +911,32 @@ def probe_daemon(
         return None
     if not isinstance(result, dict):
         raise LocalRPCProtocolError("ping result must be an object")
+    return result
+
+
+def query_inbox_gauge(
+    socket_path: str | Path,
+    *,
+    timeout: float = _PROBE_TIMEOUT_SECONDS,
+) -> dict[str, Any] | None:
+    """The inbox gauge of the daemon at `socket_path`; None when nothing answers.
+
+    Never starts a daemon.
+    """
+    path = Path(socket_path)
+    try:
+        result = asyncio.run(
+            LocalRuntimeProxy(path)._call("inbox_gauge", {}, response_timeout=timeout)
+        )
+    except LocalRPCUnavailable as exc:
+        cause = exc.__cause__
+        if isinstance(cause, OSError):
+            detail = _over_long_socket_path(cause, path)
+            if detail is not None:
+                raise LocalRPCOwnershipError(detail) from exc
+        return None
+    if not isinstance(result, dict):
+        raise LocalRPCProtocolError("inbox_gauge result must be an object")
     return result
 
 

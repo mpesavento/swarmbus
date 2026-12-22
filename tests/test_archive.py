@@ -12,6 +12,7 @@ from swarmbus.archive import (
     MessageConflictError,
     SQLiteArchive,
     SQLiteMessageStore,
+    read_only_inbox_gauge,
     state_db_path,
 )
 from swarmbus.message import AgentMessage
@@ -1359,3 +1360,156 @@ async def test_pending_inbox_count_reports_unacknowledged_rows(db_path, msg):
         assert await store.pending_inbox_count() == 0
     finally:
         await store.close()
+
+
+def _gauge_store(db_path, now):
+    return SQLiteMessageStore(db_path, managed=False, clock=lambda: now[0])
+
+
+async def _set_inbox_column(db_path, message_id, column, value):
+    async with aiosqlite.connect(db_path) as db:
+        await db.execute(
+            f"UPDATE inbox_messages SET {column} = ? WHERE id = ?",
+            (value, message_id),
+        )
+        await db.commit()
+
+
+@pytest.mark.asyncio
+async def test_inbox_gauge_reports_an_empty_inbox_without_an_age(db_path):
+    store = _gauge_store(db_path, [1_000_000.0])
+
+    assert await store.inbox_gauge() == {
+        "depth": 0,
+        "age": "empty",
+        "oldest_received_at": None,
+        "oldest_age_seconds": None,
+    }
+
+
+@pytest.mark.asyncio
+async def test_inbox_gauge_counts_and_ages_only_deliverable_rows(db_path):
+    base = datetime(2026, 12, 20, 12, 0, tzinfo=timezone.utc)
+    store = _gauge_store(db_path, [(base + timedelta(minutes=10)).timestamp()])
+    acked, poisoned, oldest, newest = (
+        _from(sender, sender) for sender in ("acked", "poisoned", "oldest", "newest")
+    )
+    for minutes, message in enumerate((acked, poisoned, oldest, newest)):
+        assert await store.store(
+            message, source_topic=INBOX, received_at=base + timedelta(minutes=minutes),
+        ) is True
+    assert await store.ack([acked.id]) == 1
+    await _set_inbox_column(db_path, poisoned.id, "from_agent", "INVALID!")
+    assert [row["id"] for row in await store.read()] == [oldest.id, newest.id]
+
+    assert await store.inbox_gauge() == {
+        "depth": 2,
+        "age": "known",
+        "oldest_received_at": (base + timedelta(minutes=2)).isoformat(),
+        "oldest_age_seconds": 480.0,
+    }
+
+
+@pytest.mark.asyncio
+async def test_inbox_gauge_counts_an_unread_bad_row_and_never_quarantines(db_path):
+    received = datetime(2026, 12, 20, 12, 0, tzinfo=timezone.utc)
+    store = _gauge_store(db_path, [(received + timedelta(minutes=5)).timestamp()])
+    message = _from("wren", "poisoned")
+    await store.store(message, source_topic=INBOX, received_at=received)
+    await _set_inbox_column(db_path, message.id, "from_agent", "INVALID!")
+
+    gauge = await store.inbox_gauge()
+
+    assert (gauge["depth"], gauge["age"], gauge["oldest_age_seconds"]) == (1, "known", 300.0)
+    async with aiosqlite.connect(db_path) as db:
+        async with db.execute("SELECT COUNT(*) FROM inbox_message_quarantine") as cursor:
+            assert (await cursor.fetchone())[0] == 0
+    assert await store.read() == []
+    assert (await store.inbox_gauge())["depth"] == 0
+
+
+@pytest.mark.parametrize(
+    "received_at",
+    ["not-a-timestamp", "2026-12-20T11:00:00", "2026-12-20T12:30:00+00:00"],
+    ids=["unparseable", "naive", "after-now"],
+)
+@pytest.mark.asyncio
+async def test_inbox_gauge_keeps_depth_but_not_age_when_the_oldest_is_unknown(
+    db_path, received_at,
+):
+    base = datetime(2026, 12, 20, 12, 0, tzinfo=timezone.utc)
+    store = _gauge_store(db_path, [(base + timedelta(minutes=10)).timestamp()])
+    first, second = _from("wren", "first"), _from("robin", "second")
+    await store.store(first, source_topic=INBOX, received_at=base)
+    await store.store(second, source_topic=INBOX, received_at=base + timedelta(minutes=1))
+    await _set_inbox_column(db_path, first.id, "received_at", received_at)
+
+    assert await store.inbox_gauge() == {
+        "depth": 2,
+        "age": "unknown",
+        "oldest_received_at": None,
+        "oldest_age_seconds": None,
+    }
+
+
+@pytest.mark.asyncio
+async def test_inbox_gauge_orders_receipt_times_by_instant_not_text(db_path):
+    pacific = timezone(timedelta(hours=-8))
+    store = _gauge_store(
+        db_path, [datetime(2026, 12, 20, 19, 0, tzinfo=timezone.utc).timestamp()],
+    )
+    # As text, 10:00-08:00 (18:00 UTC) sorts before 17:00+00:00.
+    later, earlier = _from("wren", "later"), _from("robin", "earlier")
+    await store.store(
+        later, source_topic=INBOX, received_at=datetime(2026, 12, 20, 10, 0, tzinfo=pacific),
+    )
+    await store.store(
+        earlier, source_topic=INBOX,
+        received_at=datetime(2026, 12, 20, 17, 0, tzinfo=timezone.utc),
+    )
+
+    gauge = await store.inbox_gauge()
+
+    assert gauge["oldest_received_at"] == "2026-12-20T17:00:00+00:00"
+    assert gauge["oldest_age_seconds"] == 7200.0
+
+
+@pytest.mark.asyncio
+async def test_read_only_inbox_gauge_matches_the_store_and_writes_nothing(db_path):
+    received = datetime(2026, 12, 20, 12, 0, tzinfo=timezone.utc)
+    now = [(received + timedelta(minutes=5)).timestamp()]
+    store = _gauge_store(db_path, now)
+    await store.store(_from("wren", "one"), source_topic=INBOX, received_at=received)
+    expected = await store.inbox_gauge()
+    before = Path(db_path).read_bytes()
+
+    assert await read_only_inbox_gauge(db_path, clock=lambda: now[0]) == expected
+    assert Path(db_path).read_bytes() == before
+
+
+@pytest.mark.asyncio
+async def test_read_only_inbox_gauge_refuses_rather_than_migrates_an_old_schema(db_path):
+    async with aiosqlite.connect(db_path) as db:
+        await db.execute(
+            "CREATE TABLE swarmbus_schema (component TEXT PRIMARY KEY, version INTEGER NOT NULL)"
+        )
+        await db.execute("INSERT INTO swarmbus_schema VALUES ('inbox', 1)")
+        await db.execute(
+            """CREATE TABLE inbox_messages (
+                id TEXT PRIMARY KEY, received_at TEXT NOT NULL, acknowledged_at TEXT
+            )"""
+        )
+        await db.commit()
+
+    with pytest.raises(aiosqlite.Error, match="inbox_message_quarantine"):
+        await read_only_inbox_gauge(db_path)
+
+    async with aiosqlite.connect(db_path) as db:
+        async with db.execute(
+            "SELECT version FROM swarmbus_schema WHERE component = 'inbox'"
+        ) as cursor:
+            assert (await cursor.fetchone())[0] == 1
+        async with db.execute(
+            "SELECT 1 FROM sqlite_master WHERE name = 'inbox_message_quarantine'"
+        ) as cursor:
+            assert await cursor.fetchone() is None
