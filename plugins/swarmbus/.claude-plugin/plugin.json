@@ -1,8 +1,8 @@
 {
   "name": "swarmbus",
   "displayName": "swarmbus",
-  "version": "0.2.1",
-  "description": "Peer messaging between AI agents over MQTT: the swarmbus MCP sidecar (send_message, read_inbox, list_agents) and the using-swarmbus skill",
+  "version": "0.3.0",
+  "description": "Peer messaging between AI agents over MQTT: the swarmbus MCP sidecar (send_message, read_inbox, agent_state) and the using-swarmbus skill",
   "author": {
     "name": "Mike Pesavento",
     "url": "https://github.com/mpesavento"
@@ -15,22 +15,40 @@
     "agent_id": {
       "type": "string",
       "title": "Agent id",
-      "description": "This agent's swarmbus id, e.g. planner. Peers address it by this name.",
+      "description": "This agent's swarmbus id, e.g. planner. Peers address it by this name. The plugin runs the swarmbus command but does not install it: run uv tool install \"swarmbus-py[mcp]\" first.",
       "required": true
     },
     "broker": {
       "type": "string",
       "title": "Broker host",
-      "description": "Host name or IP of the MQTT broker",
-      "default": "localhost"
+      "description": "Host name or IP of the MQTT broker. Leave empty to use [broker] host from ~/.swarmbus/config.ini, else localhost.",
+      "default": ""
     },
     "port": {
-      "type": "number",
+      "type": "string",
       "title": "Broker port",
-      "description": "Port of the MQTT broker",
-      "default": 1883,
-      "min": 1,
-      "max": 65535
+      "description": "Port of the MQTT broker. Leave empty to use [broker] port from ~/.swarmbus/config.ini, else 1883.",
+      "default": ""
+    },
+    "topic_root": {
+      "type": "string",
+      "title": "Topic root",
+      "description": "Topic root of the swarm this agent joins, e.g. fleet. Leave empty to use [broker] topic_root from ~/.swarmbus/config.ini, else the unrooted layout.",
+      "default": ""
+    },
+    "broker_username": {
+      "type": "string",
+      "title": "Broker username",
+      "description": "Username for the MQTT broker. Leave empty to use [broker] username from ~/.swarmbus/config.ini, or none.",
+      "sensitive": true,
+      "default": ""
+    },
+    "broker_password": {
+      "type": "string",
+      "title": "Broker password",
+      "description": "Password for the MQTT broker. Leave empty to use [broker] password from ~/.swarmbus/config.ini, or none.",
+      "sensitive": true,
+      "default": ""
     }
   }
 }

@@ -1,9 +1,13 @@
 import json
 import os
+from datetime import datetime
+from pathlib import Path
 from unittest.mock import patch, AsyncMock, MagicMock
+import pytest
 from click.testing import CliRunner
 import aiomqtt
-from swarmbus.cli import main
+from swarmbus.cli import _detect_agent_id, main
+from swarmbus.topics import TopicMap
 
 
 def test_send_inline_body(tmp_path):
@@ -1338,6 +1342,100 @@ def _doctor():
     return result, envs
 
 
+@pytest.mark.parametrize(
+    ("process", "broker_fails", "wake_wired", "exit_code", "freshness", "summary"),
+    [
+        pytest.param(
+            None, False, True, 0, "[·] {probe} (no daemon to check)", "all green.",
+            id="no-daemon",
+        ),
+        pytest.param(
+            PermissionError("process details unavailable"), False, True, 3,
+            "[?] {probe} could not verify", "1 check(s) could not be verified.",
+            id="unverified",
+        ),
+        pytest.param(
+            PermissionError("process details unavailable"), False, False, 3,
+            "[?] {probe} could not verify", "1 check(s) could not be verified.",
+            id="unverified-over-warning",
+        ),
+        pytest.param(
+            PermissionError("process details unavailable"), True, True, 1,
+            "[?] {probe} could not verify", "1 failure(s), 0 warning(s), 1 unverified",
+            id="failure-over-unverified",
+        ),
+        pytest.param(
+            "80000", False, True, 0, "[✓] {probe} ok", "all green.", id="fresh",
+        ),
+        pytest.param(
+            "20000", False, True, 1, "[✗] {probe} STALE", "1 failure(s)", id="stale",
+        ),
+        pytest.param(
+            "bad", False, True, 3,
+            "[?] {probe} could not verify", "1 check(s) could not be verified.",
+            id="malformed-process-stat",
+        ),
+        pytest.param(
+            RuntimeError("unexpected probe error"), False, True, 0,
+            "[⚠] {probe} ERROR", "1 warning(s) above.", id="unexpected-warning",
+        ),
+    ],
+)
+def test_doctor_reports_daemon_freshness(
+    tmp_path, monkeypatch, process, broker_fails, wake_wired, exit_code, freshness, summary,
+):
+    original_read_text = Path.read_text
+
+    def read_text(path, *args, **kwargs):
+        if path == Path("/proc/4242/stat"):
+            if isinstance(process, Exception):
+                raise process
+            fields = ["S", *["0"] * 18, process]
+            return "4242 (daemon worker) " + " ".join(fields)
+        if path == Path("/proc/uptime"):
+            return "1000.00 1000.00\n"
+        return original_read_text(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", read_text)
+    monkeypatch.setattr("swarmbus.__file__", str(tmp_path / "__init__.py"))
+    source = tmp_path / "message.py"
+    source.touch()
+    os.utime(source, (1500, 1500))
+
+    unit = {
+        "ActiveState": "active",
+        "MainPID": "0" if process is None else "4242",
+        "ExecStart": "swarmbus start --invoke wake" if wake_wired else "swarmbus start",
+    }
+    with patch("swarmbus.cli._systemd_unit_properties", return_value=unit), \
+         patch("swarmbus.cli.datetime", wraps=datetime) as clock, \
+         patch("swarmbus.cli.os.sysconf", return_value=100), \
+         patch("swarmbus.cli.AgentBus") as MockBus, \
+         patch("swarmbus.cli.aiomqtt.Client") as MockClient:
+        clock.now.return_value = datetime.fromtimestamp(2000)
+        MockBus.probe.return_value._aiomqtt_kwargs.return_value = {}
+        MockBus.probe.return_value.list_agents = AsyncMock(return_value=["sparrow"])
+        if broker_fails:
+            MockClient.side_effect = OSError("broker unavailable")
+        result = CliRunner().invoke(
+            main,
+            ["doctor", "--agent-id", "sparrow", "--state-dir", str(tmp_path / "state")],
+            env={
+                "CLAUDE_CONFIG_DIR": str(tmp_path / "claude"),
+                "SWARMBUS_OUTBOX_SPARROW": str(tmp_path / "outbox.md"),
+                "SWARMBUS_TOPIC_ROOT": "",
+            },
+        )
+
+    assert result.exit_code == exit_code, result.output
+    assert summary in result.output
+    assert freshness.format(probe="4. daemon library fresh....") in result.output
+    if not wake_wired:
+        assert "[⚠] 5. --invoke wired" in result.output
+    if isinstance(process, Exception):
+        assert str(process) in result.output
+
+
 def test_doctor_does_not_create_the_outbox(tmp_path, monkeypatch):
     monkeypatch.delenv("SWARMBUS_OUTBOX", raising=False)
     outbox = tmp_path / "missing" / "deeper" / "doc-agent-outbox.md"
@@ -1362,6 +1460,80 @@ def test_doctor_keeps_callers_systemd_user_env(monkeypatch):
     assert {(e["XDG_RUNTIME_DIR"], e["DBUS_SESSION_BUS_ADDRESS"]) for e in envs} == {
         ("/custom/run", "unix:path=/custom/bus"),
     }
+
+
+def test_doctor_flags_a_double_claude_registration(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+
+    def probe():
+        result, _ = _doctor()
+        line = next(
+            (l for l in result.output.splitlines() if "10. claude registration" in l), None
+        )
+        assert line is not None, result.output
+        return line, result.output
+
+    line, _ = probe()
+    assert "[·]" in line
+    assert "(no swarmbus plugin or setup-cc-plugin.sh registration)" in line
+
+    registry = tmp_path / ".claude" / "plugins" / "installed_plugins.json"
+    registry.parent.mkdir(parents=True)
+    registry.write_text(json.dumps({"version": 2, "plugins": {"swarmbus@swarmbus": []}}))
+    line, _ = probe()
+    assert "[✓]" in line
+    assert "the swarmbus plugin (swarmbus@swarmbus)" in line
+
+    claude_json = tmp_path / ".claude.json"
+    claude_json.write_text(json.dumps({"mcpServers": {"swarmbus": {"command": "swarmbus"}}}))
+    line, output = probe()
+    assert "[⚠]" in line
+    assert "registered twice" in line
+    assert f"MCP server swarmbus in {tmp_path}/.claude.json" in line
+    fix = next(l for l in output.splitlines() if l.strip().startswith("fix:") and "claude mcp remove" in l)
+    assert "claude mcp remove --scope user swarmbus" in fix
+
+    registry.unlink()
+    line, _ = probe()
+    assert "[✓]" in line
+    assert "scripts/setup-cc-plugin.sh (MCP server swarmbus in" in line
+
+    cfg = tmp_path / "cfg"
+    (cfg / "plugins").mkdir(parents=True)
+    (cfg / "plugins" / "installed_plugins.json").write_text(
+        json.dumps({"version": 2, "plugins": {"swarmbus@swarmbus": []}})
+    )
+    (cfg / "skills" / "using-swarmbus").mkdir(parents=True)
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(cfg))
+    line, output = probe()
+    assert "registered twice" in line
+    assert f"skill at {cfg}/skills/using-swarmbus" in line
+    assert "MCP server swarmbus" not in line
+    assert any(
+        l.strip().startswith("fix:") and f"rm -rf {cfg}/skills/using-swarmbus" in l
+        for l in output.splitlines()
+    ), output
+
+    (cfg / "plugins" / "installed_plugins.json").write_text("{")
+    line, _ = probe()
+    assert "[⚠]" in line
+    assert "cannot read" in line
+
+
+def test_doctor_quotes_the_skill_path_in_the_removal_hint(tmp_path, monkeypatch):
+    cfg = tmp_path / "my config"
+    (cfg / "plugins").mkdir(parents=True)
+    (cfg / "plugins" / "installed_plugins.json").write_text(
+        json.dumps({"version": 2, "plugins": {"swarmbus@swarmbus": []}})
+    )
+    (cfg / "skills" / "using-swarmbus").mkdir(parents=True)
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(cfg))
+    result, _ = _doctor()
+    assert any(
+        l.strip().startswith("fix:") and f"rm -rf '{cfg}/skills/using-swarmbus'" in l
+        for l in result.output.splitlines()
+    ), result.output
 
 
 def test_detect_agent_id_keeps_callers_env_and_defaults_when_unset(monkeypatch):
@@ -1389,3 +1561,72 @@ def test_detect_agent_id_keeps_callers_env_and_defaults_when_unset(monkeypatch):
     assert (envs[1]["XDG_RUNTIME_DIR"], envs[1]["DBUS_SESSION_BUS_ADDRESS"]) == (
         f"/run/user/{uid}", f"unix:path=/run/user/{uid}/bus",
     )
+
+
+def _listed_units(*names):
+    """What `systemctl --user list-units --no-legend` prints for `names`."""
+    return MagicMock(
+        returncode=0,
+        stdout="".join(f"{name} loaded active running x\n" for name in names),
+    )
+
+
+def test_detect_agent_id_reads_the_agent_out_of_a_rooted_unit_name():
+    """A rooted unit name is agent id AND root; only the agent id is one."""
+    units = _listed_units(
+        "swarmbus-rx:fleet.service", "swarmbus-tx:lab.service"
+    )
+    with patch("subprocess.run", return_value=units):
+        assert _detect_agent_id(TopicMap(root="fleet")) == "rx"
+        assert _detect_agent_id(TopicMap(root="lab")) == "tx"
+
+
+def test_detect_agent_id_refuses_units_from_another_root():
+    """Two swarms on one host: the agent id is per root, not per host."""
+    units = _listed_units(
+        "swarmbus-rx:fleet.service", "swarmbus-tx:fleet.service"
+    )
+    with patch("subprocess.run", return_value=units):
+        with pytest.raises(RuntimeError, match="multiple"):
+            _detect_agent_id(TopicMap(root="fleet"))
+
+    with patch("subprocess.run", return_value=_listed_units("swarmbus-rx:lab.service")):
+        with pytest.raises(RuntimeError) as excinfo:
+            _detect_agent_id()
+    # The message names what it did see, or the operator has no idea why a
+    # unit that is plainly running was not detected.
+    assert "swarmbus-rx:lab.service" in str(excinfo.value)
+
+
+def test_detect_agent_id_falls_back_to_the_unit_name_without_a_root():
+    """An install from before unit names carried the root is still running.
+
+    Its name cannot say which root it serves, so a rooted run accepts it
+    rather than claiming no daemon exists.
+    """
+    with patch("subprocess.run", return_value=_listed_units("swarmbus-planner.service")):
+        assert _detect_agent_id(TopicMap(root="fleet")) == "planner"
+        assert _detect_agent_id() == "planner"
+
+
+def test_detect_agent_id_filters_legacy_units_by_their_root_pin():
+    fleet_unit = TopicMap().systemd_unit("rx")
+    lab_unit = TopicMap().systemd_unit("tx")
+    pins = {fleet_unit: "/fleet/", lab_unit: "lab"}
+
+    def systemctl(argv, **_kwargs):
+        if "list-units" in argv:
+            return _listed_units(fleet_unit, lab_unit)
+        unit = argv[argv.index("show") + 1]
+        return MagicMock(
+            returncode=0,
+            stdout=(
+                "ActiveState=active\n"
+                "ExecStart=/usr/bin/swarmbus start "
+                f"--agent-id {unit} --topic-root={pins[unit]}\n"
+            ),
+        )
+
+    with patch("subprocess.run", side_effect=systemctl):
+        assert _detect_agent_id(TopicMap(root="fleet")) == "rx"
+        assert _detect_agent_id(TopicMap(root="lab")) == "tx"

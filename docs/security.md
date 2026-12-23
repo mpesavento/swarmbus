@@ -86,6 +86,8 @@ The same `SWARMBUS_BROKER_*` vars work for the MCP sidecar registered with Claud
 
 `swarmbus init` accepts the same six broker auth flags. When any are supplied (or read from the matching `SWARMBUS_BROKER_*` env var), they're written into a systemd drop-in at `~/.config/systemd/user/swarmbus-<agent-id>.service.d/auth.conf` (mode 0600), which systemd merges with the main unit at daemon-reload time. The main `ExecStart` line stays clean.
 
+Under a topic root the unit carries the root, and the drop-in directory follows it: `swarmbus-<agent-id>:<root>.service.d/auth.conf`. systemd silently ignores a drop-in whose directory does not match its unit, so credentials left in the unrooted path never reach a rooted daemon. The root is escaped here rather than spelled as it is in the MQTT client id (`swarmbus-<id>@<root>`), because systemd reads `@` as a template-instance separator; characters outside `A-Za-z0-9._-` become `:` followed by two hex digits.
+
 ```bash
 swarmbus init --agent-id laptop-cc \
   --broker mqtt.example.com \
@@ -109,32 +111,91 @@ Use `mosquitto_passwd`. The username is exactly the agent id. `-c` creates the f
 ```bash
 sudo mosquitto_passwd -c /etc/mosquitto/swarmbus.passwd planner   # first agent only: -c overwrites
 sudo mosquitto_passwd /etc/mosquitto/swarmbus.passwd coder        # each further agent
+sudo mosquitto_passwd /etc/mosquitto/swarmbus.passwd maintenance  # registry maintenance
 ```
 
 ### ACL file
 
 ```
 # /etc/mosquitto/swarmbus.acl
-# Every login: read its own inbox; publish and read its own presence.
-# %u is the MQTT username, which must equal the agent id.
+# Every agent login: read its own inbox; publish/read its own presence
+# and registry record. %u must equal the agent id.
 pattern read agents/%u/inbox
 pattern readwrite agents/%u/presence
+pattern write swarmbus/registry/%u
 
 # One block per agent id: send to any inbox, see every agent's
-# presence, send and receive broadcasts.
+# presence and registry record, and send/receive broadcasts.
 user planner
 topic write agents/+/inbox
 topic read agents/+/presence
+topic read swarmbus/registry/+
 topic readwrite agents/broadcast
 
 user coder
 topic write agents/+/inbox
 topic read agents/+/presence
+topic read swarmbus/registry/+
+topic readwrite agents/broadcast
+
+# Dedicated operator identity: no inbox or broadcast access.
+user maintenance
+topic readwrite agents/+/presence
+topic readwrite swarmbus/registry/+
+```
+
+- **`%u`, not `%c`.** swarmbus sets the client id to `swarmbus-<id>` (`swarmbus-<id>@<root>` under a topic root) only in persistent mode. Every other one-level connection gets a random client id from the MQTT library, so a `%c` pattern would match nothing. The username is the one thing every connection carries, which is why it must equal the agent id. Two-level sessions are the exception; see "One login, many sessions" below.
+- **Literal shared rules sit under `user`.** The `%u` `pattern` lines apply to every authenticated user. Literal `topic` lines before the first `user` line apply only to anonymous clients, so the remaining shared permissions are repeated in one `user` block per agent id. Add a block when you add an agent. Mosquitto 2.1 logs a startup warning for every `pattern` line that has no `%u` or `%c`.
+
+### With a topic root
+
+When the swarm runs under a topic root (`--topic-root fleet`, see [configuration.md](configuration.md#topic-root)), put the root in front of every agent and registry line. Broadcast stays unrooted:
+
+```
+pattern read fleet/agents/%u/inbox
+pattern readwrite fleet/agents/%u/presence
+pattern write fleet/swarmbus/registry/%u
+
+user planner
+topic write fleet/agents/+/inbox
+topic read fleet/agents/+/presence
+topic read fleet/swarmbus/registry/+
 topic readwrite agents/broadcast
 ```
 
-- **`%u`, not `%c`.** swarmbus sets the client id to `swarmbus-<id>` only in persistent mode. Every other connection gets a random client id from the MQTT library, so a `%c` pattern would match nothing. The username is the one thing every connection carries, which is why it must equal the agent id.
-- **Shared rules sit under `user`.** In an acl_file, `topic` lines before the first `user` line apply only to anonymous clients. mosquitto 2.1 logs a startup warning for every `pattern` line that has no `%u` or `%c`. So the rules every agent shares are repeated in one `user` block per agent id. Add a block when you add an agent.
+- **A root is a namespace, not a secret.** Anyone who can read a process's flags, environment or config file knows it. The login and the ACL are what keep one swarm out of another's topics.
+- **A wrong root fails silently.** A process started without the root, or with another one, connects without error. The broker drops what it publishes and delivers it nothing, as under "Silent denials" below.
+- **Broadcast crosses roots.** `agents/broadcast` is one topic for every swarm on the broker. Leave that line out for a swarm that must not exchange broadcasts with the others.
+
+### One login, many sessions
+
+The recipe above needs a login for every agent id. That does not work for short-lived sessions with generated ids. Give those sessions one shared login and a two-level topic address instead (`--topic-address`, see [configuration.md](configuration.md#two-level-topic-address)). An agent `flock__wren` at the address `flock/wren` logs in as `flock` and connects with the MQTT client id `wren` — the address's second level. `%u` then matches the login and `%c` the session, naming that session's topics and no other's.
+
+⚠️ **Both halves of this are load-bearing, and the second is not in mosquitto's documentation.** A substitution token must occupy a whole topic level in the pattern — that part is documented. A substituted *value* must also stay within a single level: mosquitto 2.1 compares `%c` against one level and fails if the value runs past the separator, and its unit tests classify a slash-bearing client id alongside `+` and `#`. So the client id cannot be the whole `flock/wren` address. Mosquitto 2.0.x expanded the value into a buffer before matching and did accept it, which is why a `%c`-only recipe appears to work on older brokers and silently grants nothing on 2.1.
+
+```
+# Each session of a login: read its own inbox; publish/read its own
+# presence and registry record. %u is the login, %c the session.
+pattern read agents/%u/%c/inbox
+pattern readwrite agents/%u/%c/presence
+pattern write swarmbus/registry/%u/%c
+
+# One block per shared login: send to any session's inbox and see every
+# session's presence and registry record.
+user flock
+topic write agents/+/+/inbox
+topic read agents/+/+/presence
+topic read swarmbus/registry/+/+
+```
+
+Start each session with `--agent-id <login>__<session>`, `--topic-address <login>/<session>` and `--username <login>`.
+
+- **Not with `--persistent`.** A persistent session's client id is always `swarmbus-<agent-id>`, so `%c` does not match it. The broker drops its presence and registry publishes and delivers it nothing. Give a persistent agent its own login, as in the recipe above.
+- **Client ids are broker-wide, and the session level alone is not unique.** `flock/wren` and `roost/wren` both connect as `wren`, so they disconnect each other in a reconnect loop with wills firing, even under different logins or roots. Generate session names unique across the broker rather than within a login: a random token does this, a role name like `relay` does not. The level cannot be qualified to fix this — anything but the bare session level stops `%c` matching the topic.
+- **One login's sessions can still impersonate each other.** A client id is whatever the client says it is, so a process holding the `flock` login can connect as `wren`, disconnecting the real session and taking over its topics. The ACL keeps cooperating sessions of one login out of each other's way; it does not protect one from another. What it *does* enforce is the boundary **between** logins: `%u` is authenticated, so `roost` connecting as `wren` reaches `agents/roost/wren/...` and never `flock`'s.
+- **Both layouts on one broker.** For sessions and one-level agents to see and reach each other, add `topic write agents/+/inbox`, `topic read agents/+/presence` and `topic read swarmbus/registry/+` to the shared login's block, and the three `+/+` lines to each one-level agent's block.
+- **Registry maintenance.** Add `topic readwrite agents/+/+/presence` and `topic readwrite swarmbus/registry/+/+` to the `maintenance` block, or `registry-gc` cannot clear a session's records.
+- **With a topic root**, put the root in front of every line, as above.
 
 ### Broker config
 
@@ -167,7 +228,8 @@ mosquitto 2.x warns about a password or ACL file it does not own or that others 
 | `swarmbus send`, `read`, `watch` | `SWARMBUS_BROKER_USERNAME` / `SWARMBUS_BROKER_PASSWORD`, or `--username` / `--password`. The username must equal `--agent-id`. Prefer the env vars, because flags show in `ps`. |
 | `swarmbus mcp-server` | The same two env vars in the MCP host's `env` block for the server, or the flags in its `args`. |
 | `swarmbus list`, `swarmbus doctor` | Any agent's login. They only read presence. |
-| any `swarmbus` command, from the config file | The config file (`~/.swarmbus/config.ini`, `--config`, `SWARMBUS_CONFIG`) can hold `[broker] username` and `[broker] password`, below the flags and env vars. `[broker] password` is accepted only in a file with mode 0600 (or 0400): the CLI exits 2 when group or others can read the file. Prefer `SWARMBUS_BROKER_PASSWORD`. See [configuration.md](configuration.md). |
+| `swarmbus registry-list`, `registry-gc`, `registry-forget` | The dedicated `maintenance` login. It can read and tombstone registry/presence records, so do not reuse it for an agent runtime. |
+| any `swarmbus` command, from the config file | The config file (`~/.swarmbus/config.ini`, `--config`, `SWARMBUS_CONFIG`) can hold `[broker] username` and `[broker] password`, below the flags and env vars. A file containing `[broker] password` must have no group or other permission bits (normally mode 0600 or 0400); otherwise the CLI exits 2. Prefer `SWARMBUS_BROKER_PASSWORD`. See [configuration.md](configuration.md). |
 
 ### What this does not stop
 
@@ -188,5 +250,6 @@ mosquitto 2.x warns about a password or ACL file it does not own or that others 
 | `ssl.SSLCertVerificationError: …Hostname mismatch`  | Broker cert's CN/SAN doesn't match the hostname you're connecting to. Re-issue with the right SAN.           |
 | Connect succeeds, all SUBSCRIBE return SUBACK, no messages arrive | Mosquitto 2.1+ grants SUBACK at the protocol level; ACLs filter at message **delivery**. Check the broker ACL file. |
 | Connects without error, but `read`/`watch` never receive anything, or the agent is missing from `swarmbus list` | The broker login is not the agent id, so the ACL drops its deliveries and its presence publishes without telling the client. Use the agent id as the username. |
+| A sidecar at a two-level topic address connects without error, but is missing from `agent_state` and receives nothing | The ACL matches its topics as `<login>/<client id>`. The login is not the first level of the address, or the sidecar runs with `--persistent` and so connects as `swarmbus-<agent-id>`. See "One login, many sessions". |
 | `swarmbus start` exits immediately with `ValueError: client_cert and client_key must be set together` | mTLS half-configured. Either set both or set neither.                                                       |
 | Broker rate-limits / drops your connection     | Out of scope of swarmbus today; tracked in #26. See "Broker limits" in the README for the queue and size caps mosquitto does have. |

@@ -7,6 +7,7 @@ import logging
 import os
 import re
 import ssl
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, List
@@ -19,6 +20,7 @@ except ImportError:  # swarmbus runs on Linux and macOS; this only keeps the imp
     fcntl = None  # type: ignore[assignment]
 
 from .message import AgentMessage, _validate_registered_agent_id, sanitize_field
+from .registry import RegistryRecord, presence_payload
 from .handlers.base import BaseHandler
 from .handlers.file_bridge import FileBridgeHandler
 from .topics import DEFAULT_TOPICS, TopicMap
@@ -68,6 +70,11 @@ def _build_tls_context(
     if client_cert and client_key:
         context.load_cert_chain(certfile=client_cert, keyfile=client_key)
     return context
+
+
+def _legacy_presence_payload(agent_id: str, status: str) -> str:
+    """Serialize the legacy presence payload."""
+    return json.dumps({"agent": agent_id, "status": status})
 
 
 def _open_outbox_locked(p: Path):
@@ -184,7 +191,8 @@ class AgentBus:
     # builds an instance via cls.__new__ and never runs __init__, so an
     # instance-only attribute would leave probe buses unable to build a
     # topic. Root-less by default, which keeps the wire format unchanged;
-    # a rooted deployment overrides this with TopicMap(root=...).
+    # a rooted deployment passes topics=TopicMap(root=...) to __init__ or
+    # probe().
     topics: TopicMap = DEFAULT_TOPICS
     # Same reasoning: a probe bus never runs __init__ and holds nothing.
     hold_store: "SQLiteMessageStore | None" = None
@@ -206,6 +214,8 @@ class AgentBus:
         client_key: str | None = None,
         hold_store: "SQLiteMessageStore | None" = None,
         trip_alerter: "TripAlerter | None" = None,
+        registry_heartbeat_seconds: float = 60.0,
+        topics: TopicMap = DEFAULT_TOPICS,
     ) -> None:
         """Construct an AgentBus.
 
@@ -248,8 +258,15 @@ class AgentBus:
 
         trip_alerter: runs once per sender newly tripped by ``hold_store``;
         closed when ``listen()`` or ``watch_inbox()`` returns.
+
+        topics: the MQTT topic layout. Pass ``TopicMap(root=...)`` to put
+        this agent's inbox, presence and registry topics under a namespace.
+        Every process on the broker that should reach it needs the same
+        root; a mismatch delivers nothing and raises nothing.
         """
         _validate_registered_agent_id(agent_id)
+        if registry_heartbeat_seconds <= 0:
+            raise ValueError("registry_heartbeat_seconds must be positive")
         self.agent_id = agent_id
         self.broker = broker
         self.port = port
@@ -272,12 +289,128 @@ class AgentBus:
         )
         self.hold_store = hold_store
         self.trip_alerter = trip_alerter
+        self.registry_heartbeat_seconds = registry_heartbeat_seconds
+        self.topics = topics
         self._handlers: List[BaseHandler] = []
         # Persistent-client state (used when AgentBus is entered as an async
         # context manager, or when connect()/close() are called explicitly).
         # When None, send() falls back to opening a per-call client.
         self._client: aiomqtt.Client | None = None
         self._client_cm: Any = None
+
+    def _registry_record(self, started_at: datetime) -> RegistryRecord:
+        return RegistryRecord(
+            agent_id=self.agent_id,
+            lifecycle="named",
+            durability="durable" if self.persistent else "ephemeral",
+            started_at=started_at,
+            last_seen=datetime.now(timezone.utc),
+        )
+
+    async def _publish_registry_heartbeat(
+        self,
+        client: aiomqtt.Client,
+        started_at: datetime,
+    ) -> None:
+        await client.publish(
+            self.topics.registry(self.agent_id),
+            self._registry_record(started_at).to_json(),
+            qos=1,
+            retain=True,
+        )
+
+    async def _registry_heartbeat_loop(
+        self,
+        client: aiomqtt.Client,
+        started_at: datetime,
+    ) -> None:
+        while True:
+            await asyncio.sleep(self.registry_heartbeat_seconds)
+            try:
+                await self._publish_registry_heartbeat(client, started_at)
+            except aiomqtt.MqttError as exc:
+                logger.warning("registry heartbeat failed: %s", exc)
+
+    @asynccontextmanager
+    async def _identity_lease(
+        self,
+        client: aiomqtt.Client,
+        started_at: datetime,
+        *,
+        enabled: bool = True,
+    ):
+        if not enabled:
+            yield
+            return
+
+        heartbeat: asyncio.Task | None = None
+        heartbeat_error: BaseException | None = None
+        heartbeat_cancelled_owner = False
+        primary_error: BaseException | None = None
+        owner = asyncio.current_task()
+
+        def stop_owner_on_heartbeat_failure(task: asyncio.Task[None]) -> None:
+            nonlocal heartbeat_cancelled_owner, heartbeat_error
+            if task.cancelled():
+                return
+            heartbeat_error = task.exception() or RuntimeError(
+                "registry heartbeat stopped unexpectedly"
+            )
+            if (
+                primary_error is None
+                and owner is not None
+                and not owner.done()
+                and owner.cancelling() == 0
+            ):
+                heartbeat_cancelled_owner = True
+                owner.cancel()
+
+        try:
+            await self._publish_registry_heartbeat(client, started_at)
+            await client.publish(
+                self.topics.presence(self.agent_id),
+                presence_payload(self.agent_id, "online"),
+                qos=1,
+                retain=True,
+            )
+            heartbeat = asyncio.create_task(
+                self._registry_heartbeat_loop(client, started_at)
+            )
+            heartbeat.add_done_callback(stop_owner_on_heartbeat_failure)
+            yield
+        except BaseException as exc:
+            primary_error = exc
+            if (
+                isinstance(exc, asyncio.CancelledError)
+                and heartbeat_cancelled_owner
+                and heartbeat_error is not None
+            ):
+                raise heartbeat_error from exc
+            raise
+        finally:
+            if heartbeat is not None:
+                if not heartbeat.done():
+                    heartbeat.cancel()
+                await asyncio.gather(heartbeat, return_exceptions=True)
+                try:
+                    await client.publish(
+                        self.topics.presence(self.agent_id),
+                        presence_payload(
+                            self.agent_id,
+                            "offline",
+                            reason="clean-shutdown",
+                        ),
+                        qos=1,
+                        retain=True,
+                    )
+                except (aiomqtt.MqttError, RuntimeError) as exc:
+                    if primary_error is None:
+                        raise
+                    logger.warning(
+                        "offline presence publish failed while handling %s: %s",
+                        type(primary_error).__name__,
+                        exc,
+                    )
 
     def _aiomqtt_kwargs(self) -> dict[str, Any]:
         """Return aiomqtt.Client kwargs for username/password/TLS.
@@ -308,6 +441,7 @@ class AgentBus:
         ca_cert: str | None = None,
         client_cert: str | None = None,
         client_key: str | None = None,
+        topics: TopicMap = DEFAULT_TOPICS,
     ) -> "AgentBus":
         """Construct a broker-only instance for operations that don't need a
         registered agent identity (e.g. `list_agents`).
@@ -318,6 +452,8 @@ class AgentBus:
 
         Auth + TLS kwargs mirror ``__init__``: a probe bus must connect with
         the same credentials as a regular bus on a hardened broker.
+        ``topics`` mirrors it too: a probe sees only the agents under its
+        own root.
         """
         self = cls.__new__(cls)
         self.agent_id = "_probe"
@@ -340,6 +476,8 @@ class AgentBus:
         self._handlers = []
         self.hold_store = None
         self.trip_alerter = None
+        self.registry_heartbeat_seconds = 60.0
+        self.topics = topics
         self._client = None
         self._client_cm = None
         return self
@@ -496,10 +634,15 @@ class AgentBus:
     async def _listen(self, reconnect_initial: float, reconnect_max: float) -> None:
         will = aiomqtt.Will(
             topic=self.topics.presence(self.agent_id),
-            payload=json.dumps({"agent": self.agent_id, "status": "offline"}),
+            payload=presence_payload(
+                self.agent_id,
+                "offline",
+                reason="connection-lost",
+            ),
             qos=1,
             retain=True,
         )
+        started_at = datetime.now(timezone.utc)
         # Persistent session: stable client identifier + clean_session=False
         # so the broker queues QoS1 messages for this agent when the listener
         # is offline, and redelivers them on reconnect.
@@ -509,7 +652,9 @@ class AgentBus:
             "max_queued_incoming_messages": MAX_QUEUED_INCOMING_MESSAGES,
         }
         if self.persistent:
-            client_kwargs["identifier"] = f"swarmbus-{self.agent_id}"
+            client_kwargs["identifier"] = self.topics.session_client_id(
+                self.agent_id
+            )
             client_kwargs["clean_session"] = False
         if self.hold_store is not None:
             # A failure propagates: better to exit than run unprotected.
@@ -551,13 +696,10 @@ class AgentBus:
 
             leave: str | None = None  # "hold" or "ack" when we break out
             try:
-                async with client_cm as client:
-                    await client.publish(
-                        self.topics.presence(self.agent_id),
-                        json.dumps({"agent": self.agent_id, "status": "online"}),
-                        qos=1,
-                        retain=True,
-                    )
+                async with (
+                    client_cm as client,
+                    self._identity_lease(client, started_at),
+                ):
                     await client.subscribe(
                         self.topics.inbox(self.agent_id), qos=1
                     )
@@ -661,12 +803,13 @@ class AgentBus:
         By default, opens a fresh non-persistent MQTT session per call —
         only messages sent with ``retain=True`` are visible.
 
-        When ``self.persistent`` is True, connects with a stable client
-        identifier (``swarmbus-<agent_id>``) and ``clean_session=False``.
+        When ``self.persistent`` is True, connects with the stable client
+        identifier of this agent's session on this topic root and
+        ``clean_session=False``.
         The broker queues QoS1 messages for this agent between calls and
         redelivers them on reconnect — no listener daemon required for
-        durable delivery.  Only one client can hold a persistent session
-        at a time; do not run a daemon and persistent MCP server for the
+        persistent delivery.  Only one client can hold a persistent session
+        at a time; do not run a daemon and a persistent MCP server for the
         same agent-id.
 
         Returns a list of message dicts (up to ``max_messages``). Malformed
@@ -685,7 +828,9 @@ class AgentBus:
             await self.hold_store.open()
         client_kwargs: dict[str, Any] = {**self._aiomqtt_kwargs()}
         if self.persistent:
-            client_kwargs["identifier"] = f"swarmbus-{self.agent_id}"
+            client_kwargs["identifier"] = self.topics.session_client_id(
+                self.agent_id
+            )
             client_kwargs["clean_session"] = False
         messages: list[dict] = []
         async with aiomqtt.Client(
@@ -730,10 +875,11 @@ class AgentBus:
         messages **published while this call is active**, plus any with
         ``retain=True`` on subscribe.
 
-        When ``self.persistent`` is True, connects as ``swarmbus-<agent_id>``
-        with ``clean_session=False`` and acknowledges by hand. The returned
-        message is acknowledged, every skipped malformed payload is
-        acknowledged, and nothing else is. Messages received but not
+        When ``self.persistent`` is True, connects under this agent's session
+        client identifier for this topic root with ``clean_session=False``
+        and acknowledges by hand. The returned message is acknowledged,
+        every skipped malformed payload is acknowledged, and nothing else
+        is. Messages received but not
         returned stay unacknowledged, so the broker redelivers them in
         order to the next call, one message per call. Only one client per
         agent-id can hold the session: do not run a daemon or persistent
@@ -762,9 +908,23 @@ class AgentBus:
             **self._aiomqtt_kwargs(),
             "max_queued_incoming_messages": MAX_QUEUED_INCOMING_MESSAGES,
         }
+        started_at: datetime | None = None
         if self.persistent:
-            client_kwargs["identifier"] = f"swarmbus-{self.agent_id}"
+            started_at = datetime.now(timezone.utc)
+            client_kwargs["identifier"] = self.topics.session_client_id(
+                self.agent_id
+            )
             client_kwargs["clean_session"] = False
+            client_kwargs["will"] = aiomqtt.Will(
+                topic=self.topics.presence(self.agent_id),
+                payload=presence_payload(
+                    self.agent_id,
+                    "offline",
+                    reason="connection-lost",
+                ),
+                qos=1,
+                retain=True,
+            )
         client_cm = aiomqtt.Client(self.broker, port=self.port, **client_kwargs)
         ack_adapter = None
         if self.persistent:
@@ -775,7 +935,14 @@ class AgentBus:
             # right after CONNACK, before our SUBSCRIBE.
             ack_adapter = _ManualAckAdapter(client_cm)
             ack_adapter.enable()
-        async with client_cm as client:
+        async with (
+            client_cm as client,
+            self._identity_lease(
+                client,
+                started_at or datetime.now(timezone.utc),
+                enabled=self.persistent,
+            ),
+        ):
             await client.subscribe(self.topics.inbox(self.agent_id), qos=1)
             try:
                 async with asyncio_timeout(timeout):
@@ -814,19 +981,24 @@ class AgentBus:
                         return result
             except asyncio.TimeoutError:
                 return None
+
         return None
 
     async def list_agents(self, collect_window: float = 0.5) -> list[str]:
         """Return sorted IDs of agents whose latest retained presence is online.
 
+        Identity comes from the presence topic; the payload's own agent-id
+        claim is never read, only its state.
+
         Raises `aiomqtt.MqttError` on broker failure; callers that want the
         graceful empty-list fallback must catch it.
         """
-        online: set[str] = set()
+        presence_by_address: dict[str, tuple[str, bool]] = {}
         async with aiomqtt.Client(
             self.broker, port=self.port, **self._aiomqtt_kwargs()
         ) as client:
-            await client.subscribe(self.topics.any_presence_filter(), qos=0)
+            for presence_filter in self.topics.presence_filters():
+                await client.subscribe(presence_filter, qos=0)
             try:
                 async with asyncio_timeout(collect_window):
                     async for mqtt_msg in client.messages:
@@ -834,17 +1006,41 @@ class AgentBus:
                             payload = json.loads(mqtt_msg.payload)
                         except (json.JSONDecodeError, TypeError, ValueError):
                             continue
-                        name = payload.get("agent")
-                        status = payload.get("status")
-                        if not name:
+                        if not isinstance(payload, dict):
                             continue
-                        if status == "online":
-                            online.add(name)
-                        else:
-                            online.discard(name)
+                        # Presence topics, not payload claims, define identity.
+                        try:
+                            topic = str(mqtt_msg.topic)
+                            address = self.topics.presence_address(topic)
+                            name = self.topics.presence_agent(topic)
+                        except ValueError as exc:
+                            logger.warning(
+                                "list_agents: skipping unattributable "
+                                "presence topic: %s", exc,
+                            )
+                            continue
+                        claimed = (
+                            payload.get("agent_id") or payload.get("agent")
+                        )
+                        if claimed and claimed != name:
+                            logger.warning(
+                                "list_agents: presence payload claims %r on "
+                                "%r's topic; attributing to the topic owner",
+                                claimed, name,
+                            )
+                        # Accept both legacy and registry presence shapes.
+                        status = payload.get("state") or payload.get("status")
+                        presence_by_address[address] = (
+                            name,
+                            status == "online",
+                        )
             except asyncio.TimeoutError:
                 pass
-        return sorted(online)
+        return sorted({
+            name
+            for name, is_online in presence_by_address.values()
+            if is_online
+        })
 
     async def disconnect(self) -> None:
         """Publish offline presence (retained). Call before process exit if
@@ -854,7 +1050,11 @@ class AgentBus:
         ) as client:
             await client.publish(
                 self.topics.presence(self.agent_id),
-                json.dumps({"agent": self.agent_id, "status": "offline"}),
+                presence_payload(
+                    self.agent_id,
+                    "offline",
+                    reason="clean-shutdown",
+                ),
                 qos=1,
                 retain=True,
             )

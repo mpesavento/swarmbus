@@ -4,6 +4,9 @@ from unittest.mock import AsyncMock, patch
 from click.testing import CliRunner
 
 from swarmbus.cli import main
+from swarmbus.config import load_config
+from swarmbus.maintenance import RegistryListReport
+from swarmbus.topics import TopicMap
 
 SEND = ["send", "--to", "wren", "--subject", "x", "--body", "y"]
 
@@ -63,6 +66,37 @@ id = sparrow
     assert bus.call_args.kwargs["broker"] == "cfg.example"
 
 
+def test_config_reaches_registry_commands(tmp_path):
+    cfg = _write(tmp_path / "registry.ini", """
+[broker]
+host = maintenance.example
+port = 2883
+username = maintenance
+password = secret
+tls = yes
+""")
+    report = RegistryListReport(scanned=0)
+    with patch("swarmbus.cli.RegistryMaintenance") as maintenance:
+        maintenance.return_value.list_registry = AsyncMock(return_value=report)
+        result = CliRunner().invoke(
+            main, ["--config", str(cfg), "registry-list"]
+        )
+
+    assert result.exit_code == 0, result.output
+    assert maintenance.call_args.kwargs == {
+        "broker": "maintenance.example",
+        "port": 2883,
+        "username": "maintenance",
+        "password": "secret",
+        "tls": True,
+        "ca_cert": None,
+        "client_cert": None,
+        "client_key": None,
+        "topics": TopicMap(),
+        "snapshot_seconds": 0.5,
+    }
+
+
 def test_config_values_convert_by_type(tmp_path):
     for spelling, expected in (("1", True), ("YES", True), ("on", True),
                                ("0", False), ("No", False), ("off", False)):
@@ -84,6 +118,13 @@ port =
     kw = bus.call_args.kwargs
     assert not kw["ca_cert"].startswith("~") and kw["ca_cert"].endswith("ca.pem")
     assert kw["port"] == 1883          # an empty value counts as not set
+
+
+def test_a_config_topic_root_is_normalized_at_load(tmp_path):
+    """Every process on the broker has to land on the same string."""
+    cfg = _write(tmp_path / "root.ini", "[broker]\ntopic_root =  /fleet/ \n")
+
+    assert load_config(str(cfg)).params["topic_root"] == "fleet"
 
 
 def test_config_reaches_the_listeners_and_tail(tmp_path):
@@ -171,6 +212,8 @@ def test_config_errors_fail_loud_with_the_path_and_never_the_value(tmp_path):
         "negative.ini": ("[limits]\nhop_limit = -1\n", "[limits] hop_limit"),
         "inf-cooldown.ini": ("[limits]\nrate_cooldown = inf\n", "[limits] rate_cooldown"),
         "bad-bool.ini": ("[broker]\ntls = SECRET1\n", "[broker] tls"),
+        "wildcard-root.ini": ("[broker]\ntopic_root = SECRET1/+\n",
+                              "[broker] topic_root"),
     }
     for name, (text, needle) in cases.items():
         cfg = _write(tmp_path / name, text)
@@ -256,3 +299,117 @@ def test_broker_password_needs_a_private_file_and_is_read_verbatim(tmp_path):
     no_pw = _write(tmp_path / "no-pw.ini", "[agent]\nid = sparrow\n", mode=0o644)
     result, _ = _send(["--config", str(no_pw), *SEND])
     assert result.exit_code == 0, result.output
+
+
+def test_empty_broker_and_port_flags_count_as_unset(tmp_path, monkeypatch):
+    from swarmbus import config as sb_config
+
+    monkeypatch.setattr(sb_config, "default_config_path",
+                        lambda: tmp_path / "home" / ".swarmbus" / "config.ini")
+    cfg = _write(tmp_path / "c.ini", """
+[agent]
+id = sparrow
+
+[broker]
+host = cfg.example
+port = 1884
+""")
+
+    result, bus = _send(["--config", str(cfg), *SEND, "--broker", "", "--port", ""])
+    assert result.exit_code == 0, result.output
+    kw = bus.call_args.kwargs
+    assert (kw["broker"], kw["port"]) == ("cfg.example", 1884)
+
+    result, bus = _send([*SEND, "--agent-id", "sparrow", "--broker", "", "--port", ""])
+    assert result.exit_code == 0, result.output
+    kw = bus.call_args.kwargs
+    assert (kw["broker"], kw["port"]) == ("localhost", 1883)
+
+    result, bus = _send(["--config", str(cfg), *SEND, "--broker", "flag.example", "--port", "1999"])
+    assert result.exit_code == 0, result.output
+    kw = bus.call_args.kwargs
+    assert (kw["broker"], kw["port"]) == ("flag.example", 1999)
+
+    result, bus = _send(["--config", str(cfg), *SEND, "--port", "abc"])
+    assert result.exit_code == 2, result.output
+    bus.assert_not_called()
+
+    with patch("swarmbus.mcp_server.run_mcp_server") as run_server:
+        result = CliRunner().invoke(
+            main, ["--config", str(cfg), "mcp-server", "--broker", "", "--port", "", "--presence"])
+    assert result.exit_code == 0, result.output
+    kw = run_server.call_args.kwargs
+    assert (kw["broker"], kw["port"]) == ("cfg.example", 1884)
+
+
+def test_mcp_daemon_takes_an_empty_broker_and_port_from_the_config_file(
+    tmp_path, monkeypatch,
+):
+    # mcp-daemon owns the broker connection on behalf of every attached
+    # proxy, so it has to honour [broker] like every other command. The
+    # Claude Code plugin passes both flags even when its settings are empty.
+    from swarmbus import config as sb_config
+
+    monkeypatch.setattr(sb_config, "default_config_path",
+                        lambda: tmp_path / "home" / ".swarmbus" / "config.ini")
+    cfg = _write(tmp_path / "daemon.ini", """
+[agent]
+id = sparrow
+
+[broker]
+host = cfg.example
+port = 1884
+""")
+    socket_path = str(tmp_path / "sparrow.sock")
+
+    # run_mcp_daemon is bound into cli at import, so patch it there.
+    with patch("swarmbus.cli.run_mcp_daemon") as run_daemon:
+        result = CliRunner().invoke(main, [
+            "--config", str(cfg), "mcp-daemon",
+            "--socket", socket_path, "--broker", "", "--port", "",
+        ])
+    assert result.exit_code == 0, result.output
+    kw = run_daemon.call_args.kwargs
+    assert (kw["broker"], kw["port"]) == ("cfg.example", 1884)
+
+    with patch("swarmbus.cli.run_mcp_daemon") as run_daemon:
+        result = CliRunner().invoke(main, [
+            "--config", str(cfg), "mcp-daemon",
+            "--socket", socket_path, "--broker", "flag.example", "--port", "1999",
+        ])
+    assert result.exit_code == 0, result.output
+    kw = run_daemon.call_args.kwargs
+    assert (kw["broker"], kw["port"]) == ("flag.example", 1999)
+
+
+def test_empty_credential_env_vars_count_as_unset(tmp_path, monkeypatch):
+    from swarmbus import config as sb_config
+
+    monkeypatch.setattr(sb_config, "default_config_path",
+                        lambda: tmp_path / "home" / ".swarmbus" / "config.ini")
+    cfg = _write(tmp_path / "c.ini", """
+[agent]
+id = sparrow
+
+[broker]
+username = sparrow
+password = file-pw
+""")
+    env = {"SWARMBUS_BROKER_USERNAME": "", "SWARMBUS_BROKER_PASSWORD": ""}
+
+    result, bus = _send(["--config", str(cfg), *SEND], env=env)
+    assert result.exit_code == 0, result.output
+    kw = bus.call_args.kwargs
+    assert (kw["username"], kw["password"]) == ("sparrow", "file-pw")
+
+    result, bus = _send([*SEND, "--agent-id", "sparrow"], env=env)
+    assert result.exit_code == 0, result.output
+    kw = bus.call_args.kwargs
+    assert (kw["username"], kw["password"]) == (None, None)
+
+    with patch("swarmbus.mcp_server.run_mcp_server") as run_server:
+        result = CliRunner().invoke(
+            main, ["--config", str(cfg), "mcp-server", "--presence"], env=env)
+    assert result.exit_code == 0, result.output
+    kw = run_server.call_args.kwargs
+    assert (kw["username"], kw["password"]) == ("sparrow", "file-pw")
