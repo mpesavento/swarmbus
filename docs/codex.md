@@ -158,6 +158,10 @@ The RPC accepts `max_messages` from 1 through 1,000 and `wait_seconds` from
 page budget leaves out pending metadata. Codex reads and acknowledges the
 actual envelopes through `read_inbox`.
 
+When `truncated` is true, `pending_messages` contains the most recently added
+pending rows and omits the oldest pending metadata. `read_inbox` returns
+envelopes in FIFO order, so the snapshot cannot predict its next page.
+
 The controller must either be the Codex app-server client or transparently
 proxy the app-server connection used by the TUI. It needs current thread and
 turn state; a second client that guesses from process state cannot safely decide
