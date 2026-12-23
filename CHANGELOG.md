@@ -16,7 +16,7 @@ If **any** of the above is "yes", the bullet spells out the mitigation a running
 
 ---
 
-## [Unreleased]
+## [0.3.0] — 2026-12-23
 
 ### Added
 - **`--topic-root` selects a topic root from the command line.** `TopicMap(root=…)` has built rooted topics since #17, but no command could select a root. `send`, `start`, `read`, `watch`, `list`, `doctor`, `held`, `tail`, `init`, `mcp-server`, `mcp-daemon`, `mcp-attach`, `registry-list`, `registry-gc` and `registry-forget` now take `--topic-root` / `SWARMBUS_TOPIC_ROOT` / `[broker] topic_root`, and the Python entry points take `topics=TopicMap(root=…)`. An explicit empty `--topic-root ""` selects the unrooted layout even over a root in the config file, and so does an empty `SWARMBUS_TOPIC_ROOT`. A root in the config file that cannot be used is a config error naming the file and `[broker] topic_root`. `mcp-attach` passes its root to the daemon it starts and refuses a running daemon on its socket that is on another root; that includes a daemon started before this change, which reports no root. See "Topic root" in `docs/configuration.md` and "With a topic root" in `docs/security.md`.
