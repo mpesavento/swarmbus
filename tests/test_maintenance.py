@@ -2285,6 +2285,140 @@ async def test_forget_preserves_session_when_sibling_disappears_during_recheck()
     ]
 
 
+_SPLIT_ONE_ADDRESS_TOMBSTONES = [
+    (DEFAULT_TOPICS.presence(SPLIT_ID), b""),
+    (DEFAULT_TOPICS.registry(SPLIT_ID), b""),
+]
+
+
+def _offline_record_with_malformed_registry_sibling(now):
+    return [
+        _message(_registry(SPLIT_ID, now=now, age_seconds=900, lifecycle="named")),
+        _message(_presence(SPLIT_ID, "offline")),
+        _Message(DEFAULT_TOPICS.registry(SPLIT_ID, topic_address=SPLIT_ADDRESS), b"{"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_force_forget_reports_a_malformed_sibling_it_left_behind():
+    now = datetime(2026, 10, 1, tzinfo=timezone.utc)
+    retained = _offline_record_with_malformed_registry_sibling(now)
+    factory = _ClientFactory([retained, retained, []])
+    maintenance = RegistryMaintenance(
+        client_factory=factory,
+        snapshot_seconds=0.001,
+        audit_sink=[].append,
+    )
+
+    result = await maintenance.forget(
+        SPLIT_ID,
+        now=now,
+        force_online=True,
+        stale_after_seconds=60,
+    )
+
+    assert result.deleted is False
+    assert result.partial is True
+    assert result.failed is False
+    assert result.session_destroyed is False
+    assert result.residual_addresses == [SPLIT_ADDRESS]
+    assert len(factory.calls) == 2
+    assert all("identifier" not in kwargs for _, kwargs in factory.calls)
+    assert [
+        call.args for call in factory.clients[1].publish.await_args_list
+    ] == _SPLIT_ONE_ADDRESS_TOMBSTONES
+
+
+@pytest.mark.asyncio
+async def test_forget_at_a_named_address_spares_the_session_of_a_malformed_sibling():
+    now = datetime(2026, 10, 1, tzinfo=timezone.utc)
+    retained = [
+        _message(_registry(SPLIT_ID, now=now, age_seconds=900, lifecycle="named")),
+        _message(_presence(SPLIT_ID, "offline")),
+        _Message(DEFAULT_TOPICS.presence(SPLIT_ID, topic_address=SPLIT_ADDRESS), b"{"),
+    ]
+    factory = _ClientFactory([retained, retained, []])
+    maintenance = RegistryMaintenance(
+        client_factory=factory,
+        snapshot_seconds=0.001,
+        audit_sink=[].append,
+    )
+
+    result = await maintenance.forget(
+        SPLIT_ID,
+        topic_address=SPLIT_ID,
+        now=now,
+        stale_after_seconds=60,
+    )
+
+    assert result.deleted is True
+    assert result.partial is False
+    assert result.session_destroyed is False
+    assert result.residual_addresses == [SPLIT_ADDRESS]
+    assert len(factory.calls) == 2
+    assert all("identifier" not in kwargs for _, kwargs in factory.calls)
+    assert [
+        call.args for call in factory.clients[1].publish.await_args_list
+    ] == _SPLIT_ONE_ADDRESS_TOMBSTONES
+
+
+@pytest.mark.asyncio
+async def test_force_forget_at_a_named_address_spares_a_live_sibling_session():
+    now = datetime(2026, 10, 1, tzinfo=timezone.utc)
+    moved = _moved_records(now)
+    factory = _ClientFactory([moved, moved, []])
+    maintenance = RegistryMaintenance(
+        client_factory=factory,
+        snapshot_seconds=0.001,
+        audit_sink=[].append,
+    )
+
+    result = await maintenance.forget(
+        SPLIT_ID,
+        topic_address=SPLIT_ID,
+        force_online=True,
+        now=now,
+        stale_after_seconds=60,
+    )
+
+    assert result.deleted is True
+    assert result.session_destroyed is False
+    assert result.residual_addresses == [SPLIT_ADDRESS]
+    assert len(factory.calls) == 2
+    assert all("identifier" not in kwargs for _, kwargs in factory.calls)
+    assert [
+        call.args for call in factory.clients[1].publish.await_args_list
+    ] == _SPLIT_ONE_ADDRESS_TOMBSTONES
+
+
+@pytest.mark.asyncio
+async def test_forget_dry_run_names_the_malformed_sibling_a_real_run_would_leave():
+    now = datetime(2026, 10, 1, tzinfo=timezone.utc)
+    retained = _offline_record_with_malformed_registry_sibling(now)
+    factory = _ClientFactory([retained, retained, []])
+    maintenance = RegistryMaintenance(
+        client_factory=factory,
+        snapshot_seconds=0.001,
+        audit_sink=[].append,
+    )
+
+    result = await maintenance.forget(
+        SPLIT_ID,
+        now=now,
+        dry_run=True,
+        force_online=True,
+        stale_after_seconds=60,
+    )
+
+    assert result.dry_run is True
+    assert result.deleted is False
+    assert result.partial is False
+    assert result.session_destroyed is False
+    assert result.residual_addresses == [SPLIT_ADDRESS]
+    assert len(factory.calls) == 2
+    _assert_nothing_published(factory)
+
+
 @pytest.mark.asyncio
 async def test_gc_durable_transient_tombstones_on_its_own_client_id():
     """GC retires persistent identities using their stable client ID."""
@@ -2900,3 +3034,25 @@ def test_registry_forget_refusal_exits_non_zero(refused_reason):
     assert result.exit_code != 0
     assert refused_reason in result.output
     assert '"refused": true' in result.output
+
+
+def test_registry_forget_exits_non_zero_when_an_address_is_left_behind():
+    """A partial forget with a residual address is not a success."""
+    report = RegistryForgetReport(
+        agent_id=SPLIT_ID,
+        dry_run=False,
+        rechecked=True,
+        partial=True,
+        residual_addresses=[SPLIT_ADDRESS],
+    )
+    with patch("swarmbus.cli.RegistryMaintenance") as maintenance:
+        maintenance.return_value.forget = AsyncMock(return_value=report)
+        result = CliRunner().invoke(
+            main,
+            ["registry-forget", "--agent-id", SPLIT_ID, "--yes"],
+        )
+
+    assert result.exit_code != 0
+    assert "incomplete" in result.output
+    assert SPLIT_ADDRESS in result.output
+    assert '"residual_addresses"' in result.output
