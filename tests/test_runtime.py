@@ -1651,12 +1651,108 @@ async def test_inbox_state_read_failure_leaves_runtime_usable():
     runtime = _runtime(store)
     state_before = runtime.state
 
-    with pytest.raises(StoreUnavailable, match="metadata unavailable"):
-        await runtime.inbox_state()
+    state = await runtime.inbox_state()
 
+    assert state["runtime_state"] == "store-degraded"
+    assert state["pending_count"] == 0
+    assert state["pending_messages"] == []
+    assert state["truncated"] is False
     assert runtime.state is state_before
+    assert runtime.last_store_error is None
     store.pending_metadata = pending_metadata
-    assert (await runtime.inbox_state())["pending_count"] == 0
+    recovered = await runtime.inbox_state()
+    assert recovered["pending_count"] == 0
+    assert recovered["runtime_state"] == state_before.value
+
+
+@pytest.mark.asyncio
+async def test_inbox_state_degraded_read_keeps_caller_cursor():
+    store = _FakeStore([])
+    runtime = _runtime(store)
+    pending_metadata = store.pending_metadata
+    initial = await runtime.inbox_state()
+    assert initial["cursor"]["generation"] == 0
+    message = _message()
+    await runtime._handle_message(_FakeMqttMessage(message), _RecordingAck())
+    assert runtime._inbox_generation == 1
+
+    store.pending_metadata = AsyncMock(
+        side_effect=sqlite3.OperationalError("metadata unavailable")
+    )
+    degraded = await runtime.inbox_state(cursor=initial["cursor"])
+
+    assert degraded["cursor"] == initial["cursor"]
+    assert degraded["reset"] is False
+    assert degraded["pending_messages"] == []
+    assert runtime._inbox_generation == 1
+
+    store.pending_metadata = pending_metadata
+    recovered = await asyncio.wait_for(
+        runtime.inbox_state(cursor=degraded["cursor"], wait_seconds=5),
+        timeout=1,
+    )
+    assert recovered["cursor"]["generation"] == 1
+    assert recovered["pending_count"] == 1
+    assert [row["id"] for row in recovered["pending_messages"]] == [message.id]
+
+
+@pytest.mark.asyncio
+async def test_inbox_state_degraded_read_without_cursor_reports_generation_read_before_query():
+    store = _FakeStore([])
+    runtime = _runtime(store)
+    await runtime._handle_message(_FakeMqttMessage(_message()), _RecordingAck())
+    assert runtime._inbox_generation == 1
+
+    async def failing(limit):
+        assert not runtime._inbox_condition.locked()
+        await runtime._advance_inbox_generation()
+        raise sqlite3.OperationalError("metadata unavailable")
+
+    store.pending_metadata = failing
+    state = await runtime.inbox_state()
+
+    assert state["cursor"] == {
+        "instance_id": runtime._inbox_instance_id,
+        "generation": 1,
+    }
+    assert state["reset"] is False
+    assert state["runtime_state"] == "store-degraded"
+    assert runtime._inbox_generation == 2
+
+
+@pytest.mark.asyncio
+async def test_inbox_state_degraded_read_after_restart_reports_reset():
+    first = _runtime(_FakeStore([]))
+    cursor = (await first.inbox_state())["cursor"]
+    store = _FakeStore([])
+    store.pending_metadata = AsyncMock(
+        side_effect=sqlite3.OperationalError("metadata unavailable")
+    )
+    restarted = _runtime(store)
+
+    state = await restarted.inbox_state(cursor=cursor)
+
+    assert state["reset"] is True
+    assert state["cursor"] == {
+        "instance_id": restarted._inbox_instance_id,
+        "generation": 0,
+    }
+    assert state["pending_messages"] == []
+
+
+@pytest.mark.asyncio
+async def test_inbox_state_degraded_read_does_not_mask_fatal():
+    store = _FakeStore([])
+    runtime = _runtime(store)
+    runtime._record_fatal(RuntimeError("broker gone"))
+    store.pending_metadata = AsyncMock(side_effect=OSError("disk full"))
+
+    state = await runtime.inbox_state()
+
+    assert state["runtime_state"] == "fatal"
+    assert state["pending_count"] == 0
+    assert state["pending_messages"] == []
+    assert runtime.state is RuntimeState.FATAL
 
 
 @pytest.mark.asyncio
