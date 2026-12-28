@@ -2,6 +2,7 @@
 # src/swarmbus/observe.py
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import logging
@@ -14,7 +15,19 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+import aiomqtt
+
+from .bus import MAX_QUEUED_INCOMING_MESSAGES, AgentBus
 from .message import AgentMessage, _escape_control, sanitize_field
+from .registry import PresenceRecord, RegistryRecord, presence_payload
+from .runtime import AcknowledgementError, _ManualAckAdapter
+from .topics import (
+    DEFAULT_TOPICS,
+    INBOX_LEAF,
+    SINGLE_LEVEL_WILDCARD,
+    TopicMap,
+    agent_id_for_topic_address,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -575,3 +588,291 @@ def render_record(record_dir: str | Path) -> None:
             except FileNotFoundError:
                 pass
             raise
+
+
+# ---------------------------------------------------------------------------
+# the observer peer
+# ---------------------------------------------------------------------------
+
+
+class _RecorderBus(AgentBus):
+    """An AgentBus whose retained registry record announces the recorder role.
+
+    The capability rides in the registry record, which already has a
+    ``capabilities`` field; the presence payload has none, so it is untouched.
+    """
+
+    def _registry_record(self, started_at: datetime) -> RegistryRecord:
+        return super()._registry_record(started_at).model_copy(
+            update={"capabilities": [RECORDER_CAPABILITY]}
+        )
+
+
+class Observer:
+    """An ordinary peer that records every topic its broker login may read."""
+
+    def __init__(
+        self,
+        observer_id: str,
+        record_dir: str | Path,
+        *,
+        broker: str = "localhost",
+        port: int = 1883,
+        username: str | None = None,
+        password: str | None = None,
+        tls: bool = False,
+        ca_cert: str | None = None,
+        client_cert: str | None = None,
+        client_key: str | None = None,
+        topics: TopicMap = DEFAULT_TOPICS,
+        clock: Callable[[], datetime] | None = None,
+        max_bytes: int = RECORD_MAX_BYTES,
+        registry_heartbeat_seconds: float = 60.0,
+    ) -> None:
+        # Validates the id (reserved words included); touches no disk.
+        self.bus = _RecorderBus(
+            agent_id=observer_id,
+            broker=broker,
+            port=port,
+            persistent=True,
+            username=username,
+            password=password,
+            tls=tls,
+            ca_cert=ca_cert,
+            client_cert=client_cert,
+            client_key=client_key,
+            registry_heartbeat_seconds=registry_heartbeat_seconds,
+            topics=topics,
+        )
+        self.observer_id = observer_id
+        self.record_dir = Path(record_dir).expanduser()
+        self.topics = topics
+        self.clock = clock or _utc_now
+        self.max_bytes = max_bytes
+        self.log: RecordLog | None = None
+        self.view = RecordView()
+
+    def subscriptions(self) -> list[str]:
+        """Every topic filter the observer subscribes to, all at QoS 1."""
+        topics = self.topics
+        return [
+            f"{topics.agents_prefix}/{SINGLE_LEVEL_WILDCARD}/{INBOX_LEAF}",
+            f"{topics.agents_prefix}/{SINGLE_LEVEL_WILDCARD}/"
+            f"{SINGLE_LEVEL_WILDCARD}/{INBOX_LEAF}",
+            topics.broadcast,
+            *topics.presence_filters(),
+            *topics.registry_filters(),
+        ]
+
+    def open(self) -> None:
+        """Open the log, rebuild the view from it and re-render the markdown."""
+        self.log = RecordLog(
+            self.record_dir, max_bytes=self.max_bytes, clock=self.clock
+        )
+        view = RecordView()
+        for record in iter_records(self.record_dir):
+            view.apply(record)
+        self.view = view
+        render_record(self.record_dir)
+
+    # -- handling --
+
+    def _is_message_topic(self, topic: str) -> bool:
+        return topic == self.topics.broadcast or (
+            topic.startswith(f"{self.topics.agents_prefix}/")
+            and topic.endswith(f"/{INBOX_LEAF}")
+        )
+
+    def handle(self, topic: str, payload: str | bytes) -> bool:
+        """Record one delivery. True once it may be acknowledged.
+
+        An ``OSError`` from the JSONL append propagates: the delivery is then
+        not acknowledged, so the broker sends it again.
+        """
+        if self.log is None:
+            self.open()
+        if self._is_message_topic(topic):
+            return self._handle_message(topic, payload)
+        if self.topics.is_registry_topic(topic):
+            return self._handle_registry(topic, payload)
+        if self.topics.is_presence_topic(topic):
+            return self._handle_presence(topic, payload)
+        return True
+
+    def _now(self) -> datetime:
+        return _as_utc(self.clock())
+
+    def _commit(self, record: dict[str, Any]) -> None:
+        assert self.log is not None
+        # The log first: the view and the markdown follow only a durable line.
+        self.log.append(record)
+        for name, text in self.view.apply(record):
+            try:
+                append_markdown(self.record_dir, name, text)
+            except OSError as exc:
+                logger.warning(
+                    "markdown write to %s failed (the next start re-renders): %s",
+                    sanitize_field(name),
+                    exc,
+                )
+
+    def _handle_message(self, topic: str, payload: str | bytes) -> bool:
+        try:
+            msg = AgentMessage.from_json(payload)
+        except Exception as exc:
+            logger.warning(
+                "Discarding invalid message envelope on %s: %s",
+                sanitize_field(topic),
+                sanitize_field(exc),
+            )
+            return True
+        if (topic, msg.id) in self.view.seen_messages:
+            return True  # a redelivery, or a retained repeat
+        self._commit(message_record(msg, topic, self._now()))
+        return True
+
+    def _handle_registry(self, topic: str, payload: str | bytes) -> bool:
+        try:
+            address = self.topics.registry_address(topic)
+            if address == self.observer_id:
+                return True
+            topic_address = address if "/" in address else None
+            if not payload:
+                if address in self.view.directory:
+                    self._commit(
+                        directory_record(
+                            agent_id_for_topic_address(address),
+                            topic_address,
+                            "leave",
+                            [],
+                            topic,
+                            self._now(),
+                        )
+                    )
+                return True
+            record = RegistryRecord.from_mqtt(topic, payload, topics=self.topics)
+        except ValueError as exc:  # pydantic's ValidationError is one
+            logger.warning(
+                "Discarding invalid registry record on %s: %s",
+                sanitize_field(topic),
+                sanitize_field(exc),
+            )
+            return True
+        if address not in self.view.directory:
+            self._commit(
+                directory_record(
+                    record.agent_id,
+                    topic_address,
+                    "join",
+                    list(record.capabilities),
+                    topic,
+                    self._now(),
+                )
+            )
+        return True
+
+    def _handle_presence(self, topic: str, payload: str | bytes) -> bool:
+        if not payload:
+            return True  # a cleared retained record is not a state change
+        try:
+            address = self.topics.presence_address(topic)
+            if address == self.observer_id:
+                return True
+            record = PresenceRecord.from_mqtt(topic, payload, topics=self.topics)
+        except ValueError as exc:
+            logger.warning(
+                "Discarding invalid presence record on %s: %s",
+                sanitize_field(topic),
+                sanitize_field(exc),
+            )
+            return True
+        if self.view.presence_state.get(address) != record.state:
+            self._commit(
+                presence_record(
+                    record.agent_id,
+                    address if "/" in address else None,
+                    record.state,
+                    record.reason,
+                    topic,
+                    self._now(),
+                )
+            )
+        return True
+
+    # -- the connection --
+
+    async def run(
+        self, reconnect_initial: float = 1.0, reconnect_max: float = 60.0
+    ) -> None:
+        """Record until the message stream ends; reconnect on broker errors."""
+        self.open()
+        bus = self.bus
+        topics = self.topics
+        will = aiomqtt.Will(
+            topic=topics.presence(self.observer_id),
+            payload=presence_payload(
+                self.observer_id, "offline", reason="connection-lost"
+            ),
+            qos=1,
+            retain=True,
+        )
+        started_at = datetime.now(timezone.utc)
+        backoff = reconnect_initial
+        while True:
+            client_cm = aiomqtt.Client(
+                bus.broker,
+                port=bus.port,
+                **bus._aiomqtt_kwargs(),
+                identifier=topics.session_client_id(self.observer_id),
+                clean_session=False,
+                will=will,
+                max_queued_incoming_messages=MAX_QUEUED_INCOMING_MESSAGES,
+            )
+            # Before connecting: the broker replays queued messages right
+            # after CONNACK, before our SUBSCRIBE.
+            adapter = _ManualAckAdapter(client_cm)
+            adapter.enable()
+            left = False
+            try:
+                async with client_cm as client, bus._identity_lease(
+                    client, started_at
+                ):
+                    for topic_filter in self.subscriptions():
+                        await client.subscribe(topic_filter, qos=1)
+                    backoff = reconnect_initial
+                    async for mqtt_msg in client.messages:
+                        try:
+                            ackable = self.handle(
+                                str(mqtt_msg.topic), mqtt_msg.payload
+                            )
+                        except OSError as exc:
+                            # Unacknowledged: the broker redelivers it, and
+                            # everything queued behind it, on reconnect.
+                            logger.error(
+                                "record write failed on %s; reconnecting: %s",
+                                sanitize_field(mqtt_msg.topic),
+                                exc,
+                            )
+                            left = True
+                            break
+                        if not ackable:
+                            continue
+                        try:
+                            adapter.ack(mqtt_msg)
+                        except AcknowledgementError as exc:
+                            logger.warning(
+                                "MQTT acknowledgement failed; reconnecting: %s",
+                                exc,
+                            )
+                            left = True
+                            break
+                if not left:
+                    return  # the iterator ended cleanly
+            except aiomqtt.MqttError as exc:
+                logger.warning(
+                    "MQTT broker disconnected (%s); reconnecting in %.1fs",
+                    exc,
+                    backoff,
+                )
+            await asyncio.sleep(backoff)
+            backoff = min(backoff * 2, reconnect_max)
