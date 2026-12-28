@@ -16,6 +16,19 @@ If **any** of the above is "yes", the bullet spells out the mitigation a running
 
 ---
 
+## [Unreleased]
+
+### Changed
+- **`inbox_state` reports a degraded store instead of raising** (#114). When the pending-metadata query fails, the private RPC returns its usual response with `runtime_state: "store-degraded"` (`"fatal"` when the runtime has already failed), `pending_count: 0`, empty `pending_messages` and `truncated: false`; it used to return a `StoreUnavailable` error. The failed read leaves the runtime's own state alone, and the cursor does not move forward: a current cursor comes back unchanged, so the next poll re-reads instead of waiting. A runtime that is itself store-degraded still fails `inbox_state` with `StoreUnavailable`, as before.
+
+### Wire-compat
+1. **Envelope shape — no change.**
+2. **Topic layout — no change.**
+3. **Retain/QoS defaults — no change.**
+4. **MCP tool contract — no change.** `inbox_state` is not an MCP tool, and the private RPC stays at schema version 2 with the same response fields. A controller that relied on the `StoreUnavailable` error must now read `runtime_state` to tell a degraded snapshot from an empty inbox.
+
+---
+
 ## [0.3.0] — 2026-12-23
 
 ### Added

@@ -162,6 +162,16 @@ When `truncated` is true, `pending_messages` contains the most recently added
 pending rows and omits the oldest pending metadata. `read_inbox` returns
 envelopes in FIFO order, so the snapshot cannot predict its next page.
 
+When the daemon cannot read pending metadata from its store, `inbox_state` still
+returns its usual response. `runtime_state` is `store-degraded`, or `fatal` if
+the runtime has already failed; `pending_count` is 0, `pending_messages` is
+empty and `truncated` is false. Those values mean "unknown", not "empty inbox".
+The failed read does not mark the runtime degraded. The cursor does not move
+forward: a current cursor comes back unchanged, and a missing or stale one
+becomes a fresh cursor at the generation read before the failed query. Because
+an unchanged cursor makes the next poll return without waiting, a controller
+should dispatch nothing from that snapshot and back off before polling again.
+
 The controller must either be the Codex app-server client or transparently
 proxy the app-server connection used by the TUI. It needs current thread and
 turn state; a second client that guesses from process state cannot safely decide
@@ -241,6 +251,7 @@ Verify the integration against a real Codex thread before relying on it:
 | Controller or app-server exits mid-dispatch | No message is acknowledged; it can be notified again after restart. |
 | Codex handles and acknowledges a message | Its stable ID disappears from the pending snapshot. |
 | Controller inspects a snapshot | No subject or body is present. |
+| Daemon cannot read its store | `inbox_state` reports `store-degraded` with no rows; the controller dispatches nothing new, backs off, and notifies pending mail after the store recovers. |
 
 The controller should expose enough logging to distinguish inbox change,
 dispatch decision, app-server request/result, and eventual MCP acknowledgement
