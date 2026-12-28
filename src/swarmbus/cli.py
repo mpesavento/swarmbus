@@ -24,6 +24,7 @@ from .handlers.file_bridge import FileBridgeHandler
 from .handlers.direct_invoke import DEFAULT_INVOKE_TIMEOUT, DirectInvocationHandler
 from .handlers.persistent import PersistentListenerHandler
 from .maintenance import RegistryMaintenance
+from .observe import RECORDER_CAPABILITY, Observer, check_record_dir, find_messages
 from .local_rpc import (
     LocalRPCDaemonMismatch,
     LocalRPCError,
@@ -3211,3 +3212,134 @@ def init(
         click.echo(f"  swarmbus init --agent-id {agent_id} --host-type {host_type} --skip-broker")
         click.echo("─" * 60)
         sys.exit(1)
+
+
+@main.command("observe")
+@click.option(
+    "--agent-id",
+    "observer_id",
+    required=True,
+    help="The observer's own agent id; it must equal its broker login. Not "
+         "read from `[agent] id` in the config file: a host agent's id would "
+         "take over that agent's persistent session.",
+)
+@click.option(
+    "--record-dir",
+    required=True,
+    type=click.Path(file_okay=False),
+    help="Directory the record is written to. Created 0700 when missing; an "
+         "existing one with group or other permission bits is refused.",
+)
+@_broker_address_options
+@click.option(
+    "--password-file",
+    type=click.Path(exists=True, dir_okay=False, readable=True),
+    help="Read the broker password from this file.",
+)
+@_topic_root_option
+@_broker_auth_options
+def observe(
+    observer_id: str,
+    record_dir: str,
+    broker: str,
+    port: int,
+    password_file: str | None,
+    topic_root: str,
+    username: str | None,
+    password: str | None,
+    ca_cert: str | None,
+    client_cert: str | None,
+    client_key: str | None,
+    tls: bool,
+) -> None:
+    """Record the traffic this broker login can read.
+
+    Runs as an ordinary peer with a persistent session. It records directed
+    messages (including two-level addresses), broadcasts, presence changes,
+    and directory joins and leaves, all readable by its login and nothing
+    else. It announces itself with the `recorder` capability in its
+    registry record, and it does not record its own presence. It appends
+    every event to record.jsonl in --record-dir, the source of truth, and renders
+    one markdown file per conversation plus one per day of presence from it.
+    Give it a read-only login (see "An observer login" in docs/security.md).
+    """
+    try:
+        password = _maintenance_password(password, password_file)
+        topics = TopicMap(root=topic_root)
+        observer = Observer(
+            observer_id,
+            record_dir,
+            broker=broker,
+            port=port,
+            username=username,
+            password=password,
+            tls=tls,
+            ca_cert=ca_cert,
+            client_cert=client_cert,
+            client_key=client_key,
+            topics=topics,
+        )
+        click.echo(f"[swarmbus] {observer_id} ready ({RECORDER_CAPABILITY})")
+        click.echo(f"  broker:      {broker}:{port}")
+        click.echo(f"  topic root:  {topics.root or '(none)'}")
+        click.echo(f"  record dir:  {record_dir}")
+        asyncio.run(observer.run())
+    except KeyboardInterrupt:
+        click.echo("\n[swarmbus] shutting down")
+    except (OSError, ValueError) as exc:
+        click.echo(f"[swarmbus] {exc}", err=True)
+        sys.exit(2)
+
+
+@main.group("record")
+def record_group() -> None:
+    """Read what `swarmbus observe` recorded."""
+
+
+@record_group.command("show")
+@click.option(
+    "--record-dir",
+    required=True,
+    type=click.Path(file_okay=False),
+    help="Directory `swarmbus observe` writes to.",
+)
+@click.argument("message_id")
+def record_show(record_dir: str, message_id: str) -> None:
+    """Print one recorded message by MESSAGE_ID.
+
+    Reads the full body from the JSONL, across rotated files, and frames it
+    as untrusted peer content, as `swarmbus read` does. Exit 1 when no
+    message has that id, 2 when the record dir is missing or too open.
+    """
+    try:
+        path = check_record_dir(record_dir)
+        matches = find_messages(path, message_id)
+    except (OSError, ValueError) as exc:
+        click.echo(f"[swarmbus] {exc}", err=True)
+        sys.exit(2)
+    if not matches:
+        click.echo(
+            f"[swarmbus] no recorded message with id {sanitize_field(message_id)}",
+            err=True,
+        )
+        sys.exit(1)
+    for record in matches:
+        env = record["envelope"]
+        click.echo(
+            f"--- from {sanitize_field(env.get('from'))} "
+            f"@ {sanitize_field(env.get('ts'))} ---"
+        )
+        click.echo(UNTRUSTED_METADATA_LABEL)
+        click.echo(f"to: {sanitize_field(env.get('to'))}")
+        click.echo(f"subject: {sanitize_field(env.get('subject'))}")
+        click.echo(f"id: {sanitize_field(env.get('id'))}")
+        click.echo(f"hops: {sanitize_field(env.get('hops', 0))}")
+        if env.get("origin"):
+            click.echo(f"origin: {sanitize_field(env['origin'])}")
+        if env.get("in_reply_to"):
+            click.echo(f"in_reply_to: {sanitize_field(env['in_reply_to'])}")
+        click.echo(f"topic: {sanitize_field(record.get('topic'))}")
+        click.echo(f"recorded_at: {sanitize_field(record.get('recorded_at'))}")
+        click.echo("")
+        click.echo(frame_body(env.get("body", "")))
+        click.echo("")
