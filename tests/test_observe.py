@@ -521,6 +521,48 @@ def test_render_refuses_symlinked_markdown(tmp_path):
     assert not list(d.glob(".*.tmp"))
 
 
+def test_render_refuses_loose_stale_temp_file_and_leaves_it_alone(tmp_path):
+    from swarmbus.observe import RecordLog, RecordPermissionError, render_record
+
+    d = _record_dir(tmp_path)
+    RecordLog(d).append(_presence("a"))
+    stale = d / ".presence-2026-12-28.md.tmp"
+    stale.write_text("operator notes\n")
+    stale.chmod(0o644)
+    with pytest.raises(RecordPermissionError, match="chmod 600"):
+        render_record(d)
+    assert stale.read_text() == "operator notes\n"
+    assert not (d / "presence-2026-12-28.md").exists()
+
+
+def test_render_refuses_symlinked_stale_temp_file(tmp_path):
+    from swarmbus.observe import RecordLog, RecordPermissionError, render_record
+
+    d = _record_dir(tmp_path)
+    RecordLog(d).append(_presence("a"))
+    target = tmp_path / "victim.md"
+    target.write_text("keep")
+    (d / ".presence-2026-12-28.md.tmp").symlink_to(target)
+    with pytest.raises(RecordPermissionError):
+        render_record(d)
+    assert target.read_text() == "keep"
+    assert (d / ".presence-2026-12-28.md.tmp").is_symlink()
+    assert not (d / "presence-2026-12-28.md").exists()
+
+
+def test_render_replaces_private_stale_temp_file(tmp_path):
+    from swarmbus.observe import RecordLog, render_record
+
+    d = _record_dir(tmp_path)
+    RecordLog(d).append(_presence("a"))
+    stale = d / ".presence-2026-12-28.md.tmp"
+    stale.write_text("junk")
+    stale.chmod(0o600)
+    render_record(d)
+    assert (d / "presence-2026-12-28.md").read_text().startswith("# Presence")
+    assert not stale.exists()
+
+
 # --- full re-render -----------------------------------------------------------
 
 

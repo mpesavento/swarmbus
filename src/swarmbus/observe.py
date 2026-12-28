@@ -566,10 +566,11 @@ def render_record(record_dir: str | Path) -> None:
     for name, texts in chunks.items():
         dest = record_dir / name
         tmp = record_dir / f".{name}.tmp"
-        try:
-            tmp.unlink()  # a stale temp file from an interrupted render
-        except FileNotFoundError:
-            pass
+        if _exists(tmp):
+            # A stale temp file from an interrupted render: only ours (a
+            # private regular file) may be replaced; anything else is refused.
+            check_record_file(tmp)
+            tmp.unlink()
         fd = os.open(
             tmp, _open_flags(os.O_WRONLY | os.O_CREAT | os.O_EXCL), _FILE_MODE
         )
