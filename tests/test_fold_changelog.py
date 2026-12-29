@@ -1,6 +1,7 @@
 """Behaviour tests for scripts/fold_changelog.py, driven through subprocess."""
 
 import ast
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -248,3 +249,53 @@ def test_script_imports_only_stdlib():
             mods.add(node.module.split(".")[0])
     assert mods
     assert mods <= set(sys.stdlib_module_names)
+
+
+def test_check_passes_on_repo_fragments():
+    assert (ROOT / "changelog.d").is_dir()
+    assert (ROOT / "changelog.d" / "README.md").is_file()
+    r = run("--check")
+    assert r.returncode == 0, r.stderr
+    assert re.search(r"\d+ fragment\(s\) OK", r.stdout), r.stdout
+
+
+def test_changelog_has_no_unreleased_section():
+    text = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
+    assert "## [Unreleased]" not in text
+
+
+def test_readme_example_fragment_passes_check(tmp_path):
+    readme = (ROOT / "changelog.d" / "README.md").read_text(encoding="utf-8")
+    m = re.search(r"```markdown\n(.*?)\n```", readme, re.S)
+    assert m, "changelog.d/README.md has no ```markdown example"
+    d = tmp_path / "frags"
+    d.mkdir()
+    (d / "42.md").write_text(m.group(1) + "\n", encoding="utf-8")
+    r = run("--check", "--fragments", d)
+    assert r.returncode == 0, r.stderr
+    assert "1 fragment(s) OK" in r.stdout
+
+
+def test_docs_point_at_fragments():
+    changelog = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
+    header = changelog.split("\n## [", 1)[0]
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    for text in (header, readme):
+        assert "changelog.d/" in text
+        assert "scripts/fold_changelog.py" in text
+    frag_readme = (ROOT / "changelog.d" / "README.md").read_text(encoding="utf-8")
+    for needle in (
+        "scripts/fold_changelog.py",
+        "--check",
+        "### Wire-compat",
+        "Envelope shape",
+        "Topic layout",
+        "Retain/QoS defaults",
+        "MCP tool contract",
+    ):
+        assert needle in frag_readme, needle
+
+
+def test_ci_runs_fragment_check():
+    wf = (ROOT / ".github" / "workflows" / "test.yml").read_text(encoding="utf-8")
+    assert "scripts/fold_changelog.py --check" in wf
