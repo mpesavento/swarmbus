@@ -545,11 +545,13 @@ class AgentBus:
         *,
         outbox_max_bytes: int = DEFAULT_OUTBOX_MAX_BYTES,
         outbox_keep: int = DEFAULT_OUTBOX_KEEP,
-    ) -> None:
+    ) -> str:
         """Publish a message.
 
         `in_reply_to`, `hops` and `origin` stamp the reply chain on the
         envelope; `origin=None` means this agent starts the chain.
+        Returns the published envelope's `id`; a reply to it carries that id
+        as `in_reply_to`.
 
         If a persistent client is open (via connect() or `async with`), it is
         reused — no per-call connection churn. Otherwise a one-shot client is
@@ -603,6 +605,7 @@ class AgentBus:
                 outbox_max_bytes,
                 outbox_keep,
             )
+        return msg.id
 
     def _alert_new_trips(self) -> None:
         if self.trip_alerter is not None and self.hold_store is not None:
