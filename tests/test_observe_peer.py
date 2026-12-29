@@ -510,3 +510,54 @@ def test_open_replays_the_log_and_rerenders_markdown(tmp_path):
     texts = [p.read_text() for p in (tmp_path / "rec").glob("conversation-*.md")]
     assert len(texts) == 1 and "kept" in texts[0]
     assert len(_records(tmp_path / "rec")) == 1
+
+
+# --- the recipient comes from the topic, one read at open ----------------------
+
+
+async def test_a_spoofed_to_is_recorded_under_the_topic_recipient(tmp_path):
+    msg = _msg("alice", "carol")
+    await _run(_observer(tmp_path), [_delivery("agents/bob/inbox", msg.to_json(), 1)])
+    [path] = (tmp_path / "rec").glob("conversation-*.md")
+    text = path.read_text()
+    assert "→ `bob` ⚠ (envelope to: `carol`)" in text
+    assert "- topic: `agents/bob/inbox`\n" in text
+    assert "→ `carol`" not in text
+    [record] = _records(tmp_path / "rec")
+    assert record["envelope"]["to"] == "carol"
+
+
+async def test_a_rooted_inbox_recipient_comes_from_the_topic(tmp_path):
+    from swarmbus.topics import TopicMap
+
+    spoofed = _msg("alice", "carol")
+    honest = _msg("alice", "bob")
+    observer = _observer(tmp_path, topics=TopicMap(root="fleet"))
+    await _run(
+        observer,
+        [
+            _delivery("fleet/agents/bob/inbox", spoofed.to_json(), 1),
+            _delivery("fleet/agents/bob/inbox", honest.to_json(), 2),
+        ],
+    )
+    texts = [p.read_text() for p in (tmp_path / "rec").glob("conversation-*.md")]
+    [first] = [t for t in texts if spoofed.id in t]
+    [second] = [t for t in texts if honest.id in t]
+    assert "→ `bob` ⚠ (envelope to: `carol`)" in first
+    assert "→ `bob`\n" in second and "⚠" not in second
+
+
+def test_open_reads_the_log_once(tmp_path):
+    from swarmbus.observe import Observer, iter_records
+
+    observer = _observer(tmp_path)
+    observer.open()
+    msg = _msg("alice", "bob")
+    observer.handle("agents/bob/inbox", msg.to_json())
+
+    again = Observer("recorder", tmp_path / "rec", clock=lambda: T0)
+    with patch("swarmbus.observe.iter_records", wraps=iter_records) as spy:
+        again.open()
+    assert spy.call_count == 1
+    assert ("agents/bob/inbox", msg.id) in again.view.seen_messages
+    assert list((tmp_path / "rec").glob("conversation-*.md"))
