@@ -146,10 +146,22 @@ class RegistryForgetReport(BaseModel):
         Literal["online", "unconfirmed-offline", "ambiguous-address"] | None
     ) = None
     already_absent: bool = False
+    # True only when every tombstone this run published landed and, when no
+    # topic address was named, no address of this agent id still holds
+    # retained state.
     deleted: bool = False
+    # True only after the clean-session client under the agent's own client
+    # id connected, published its tombstones and disconnected without error.
     session_destroyed: bool = False
     failed: bool = False
+    # Some retained state was removed and some was not: either a tombstone
+    # failed after an earlier one landed, or an address was left behind (see
+    # `residual_addresses`).
     partial: bool = False
+    # Addresses of this agent id where either read saw retained state,
+    # readable or not, that this run's tombstones leave in place, sorted.
+    # Empty on a refusal.
+    residual_addresses: list[str] = Field(default_factory=list)
 
 
 class _RegistrySnapshot:
@@ -161,6 +173,20 @@ class _RegistrySnapshot:
         # record that is actually there rather than to a rebuilt one.
         self.presence_payloads: dict[str, bytes] = {}
         self.invalid_messages = 0
+        # Addresses where a non-empty payload could not be read. Never
+        # cleared: an unreadable record may still be a live sibling.
+        self.invalid_addresses: set[str] = set()
+
+    def _mark_invalid(self, topic: str, *, registry: bool) -> None:
+        try:
+            address = (
+                self.topics.registry_address(topic)
+                if registry
+                else self.topics.presence_address(topic)
+            )
+        except ValueError:
+            return
+        self.invalid_addresses.add(address)
 
     def ingest(self, topic: str, payload: bytes) -> None:
         if self.topics.is_registry_topic(topic):
@@ -180,6 +206,7 @@ class _RegistrySnapshot:
                 )
             except (ValueError, TypeError):
                 self.invalid_messages += 1
+                self._mark_invalid(topic, registry=True)
                 return
             self.records[record.resolved_topic_address] = record
             return
@@ -202,6 +229,7 @@ class _RegistrySnapshot:
                 )
             except (ValueError, TypeError):
                 self.invalid_messages += 1
+                self._mark_invalid(topic, registry=False)
                 return
             address = record.resolved_topic_address
             self.presence[address] = record
@@ -1138,6 +1166,33 @@ class RegistryMaintenance:
                     )
                     return report
 
+            # Malformed-only state identifies neither address. The emergency
+            # override clears both possible retained pairs.
+            if (
+                requested_address is None
+                and not addresses
+                and (snapshot.invalid_messages or fresh.invalid_messages)
+            ):
+                addresses_to_clear = candidate_addresses
+            else:
+                addresses_to_clear = [address]
+            unreadable = snapshot.invalid_addresses | fresh.invalid_addresses
+            report.residual_addresses = sorted(
+                (addresses | unreadable) - set(addresses_to_clear)
+            )
+            # An unreadable record may be a live sibling; it counts as one.
+            sibling_not_confirmed_offline = any(
+                candidate_address in unreadable
+                or self._presence_evidence(
+                    fresh.records.get(candidate_address),
+                    fresh.presence.get(candidate_address),
+                    now=current,
+                    stale_after_seconds=stale_after_seconds,
+                )
+                is not PresenceEvidence.OFFLINE
+                for candidate_address in report.residual_addresses
+            )
+
             if dry_run:
                 return report
 
@@ -1161,28 +1216,6 @@ class RegistryMaintenance:
                 logger.error("registry audit failed for %s: %s", agent_id, exc)
                 report.failed = True
                 return report
-
-            other_addresses = addresses - {address}
-            sibling_not_confirmed_offline = any(
-                self._presence_evidence(
-                    fresh.records.get(candidate_address),
-                    fresh.presence.get(candidate_address),
-                    now=current,
-                    stale_after_seconds=stale_after_seconds,
-                )
-                is not PresenceEvidence.OFFLINE
-                for candidate_address in other_addresses
-            )
-            # Malformed-only state identifies neither address. The emergency
-            # override clears both possible retained pairs.
-            if (
-                requested_address is None
-                and not addresses
-                and (snapshot.invalid_messages or fresh.invalid_messages)
-            ):
-                addresses_to_clear = candidate_addresses
-            else:
-                addresses_to_clear = [address]
 
             presence_deleted = False
             try:
@@ -1229,6 +1262,7 @@ class RegistryMaintenance:
                                 qos=1,
                                 retain=True,
                             )
+                    # Set only once the clean-session block has exited cleanly.
                     report.session_destroyed = True
             except Exception as exc:
                 logger.error("registry forget failed for %s: %s", agent_id, exc)
@@ -1236,5 +1270,8 @@ class RegistryMaintenance:
                 report.partial = presence_deleted
                 return report
 
-            report.deleted = True
+            if requested_address is None and report.residual_addresses:
+                report.partial = True
+            else:
+                report.deleted = True
             return report

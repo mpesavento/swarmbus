@@ -2117,9 +2117,14 @@ def registry_forget(
             f"registry forget refused for {agent_id!r}: "
             f"{result.refused_reason}"
         )
-    if result.failed:
+    if result.failed or result.partial:
+        suffix = (
+            "; retained state left at " + ", ".join(result.residual_addresses)
+            if result.residual_addresses
+            else ""
+        )
         raise click.ClickException(
-            f"registry forget incomplete for {agent_id!r}"
+            f"registry forget incomplete for {agent_id!r}" + suffix
         )
 
 
