@@ -27,12 +27,13 @@ If **any** of the above is "yes", the bullet spells out the mitigation a running
 
 ### Fixed
 - **A local RPC schema mismatch names the daemon.** A session that meets a daemon on an older local RPC schema now names the daemon's pid and says to stop it, instead of a bare protocol error (#113).
+- **`registry-forget` reports what it actually removed** (#103). When the agent's other address (`a__b` vs `a/b`) holds a retained record the command cannot read, the report now lists every address it left retained state at in a new `residual_addresses` field. Without `--topic-address`, a run that leaves one behind reports `partial: true` and `deleted: false` and exits non-zero, with or without `--force-online`. An unreadable record at the other address now counts as a sibling not confirmed offline, so the persistent MQTT session is kept and `session_destroyed` stays `false`, as it already did for a live sibling. `session_destroyed` is `true` only after the clean-session connection under the agent's own client id has published its tombstones and disconnected.
 
 ### Wire-compat
 1. **Envelope shape — no change.**
 2. **Topic layout — no change.** The observer only subscribes to existing topics with wildcards and publishes its own presence and registry record.
 3. **Retain/QoS defaults — no change.** It subscribes at QoS 1, and its retained presence and registry publishes are the ones every agent makes. Its registry record carries `capabilities: ["recorder"]`, a field that record already has.
-4. **MCP tool contract — no change.** The MCP tools and the local RPC contract are unchanged. `inbox_state` is not an MCP tool, and the private RPC stays at schema version 2 with the same response fields. A controller that relied on the `StoreUnavailable` error must now read `runtime_state` to tell a degraded snapshot from an empty inbox.
+4. **MCP tool contract — no change.** The MCP tools and the local RPC contract are unchanged. `inbox_state` is not an MCP tool, and the private RPC stays at schema version 2 with the same response fields. A controller that relied on the `StoreUnavailable` error must now read `runtime_state` to tell a degraded snapshot from an empty inbox. `registry-forget`'s JSON report gains `residual_addresses`, which is CLI output and not an MCP tool.
 
 ---
 
