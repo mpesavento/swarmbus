@@ -22,6 +22,7 @@ from .message import AgentMessage, _escape_control, sanitize_field
 from .registry import PresenceRecord, RegistryRecord, presence_payload
 from .runtime import AcknowledgementError, _ManualAckAdapter
 from .topics import (
+    BROADCAST_AGENT_ID,
     DEFAULT_TOPICS,
     INBOX_LEAF,
     SINGLE_LEVEL_WILDCARD,
@@ -263,11 +264,9 @@ class RecordLog:
         record_dir: str | Path,
         *,
         max_bytes: int = RECORD_MAX_BYTES,
-        clock: Callable[[], datetime] = _utc_now,
     ) -> None:
         self.record_dir = ensure_record_dir(record_dir)
         self.max_bytes = max_bytes
-        self.clock = clock
         self.active = self.record_dir / ACTIVE_LOG
         self.needs_repair = False
         if _exists(self.active):
@@ -276,9 +275,6 @@ class RecordLog:
         else:
             os.close(self._open_active())
         self.active_month = self._read_active_month()
-
-    def now(self) -> datetime:
-        return _as_utc(self.clock())
 
     # -- helpers --
 
@@ -321,7 +317,7 @@ class RecordLog:
             return mtime.strftime("%Y-%m")
 
     def _rotate(self) -> None:
-        month = self.active_month or self.now().strftime("%Y-%m")
+        month = self.active_month or _utc_now().strftime("%Y-%m")
         target = self.record_dir / f"record-{month}.jsonl"
         number = 2
         while _exists(target):
@@ -339,7 +335,7 @@ class RecordLog:
         try:
             month = _parse_time(record["recorded_at"]).strftime("%Y-%m")
         except (KeyError, TypeError, ValueError):
-            month = self.now().strftime("%Y-%m")
+            month = _utc_now().strftime("%Y-%m")
 
         if _exists(self.active):
             check_record_file(self.active)
@@ -415,10 +411,25 @@ def _encode_markdown(text: str) -> bytes:
     return text.encode("utf-8", errors="backslashreplace")
 
 
+def _topic_recipient(topics: TopicMap, topic: str) -> str | None:
+    """The agent id a message topic addresses, or None if it names none."""
+    if topic == topics.broadcast:
+        return BROADCAST_AGENT_ID
+    prefix = f"{topics.agents_prefix}/"
+    suffix = f"/{INBOX_LEAF}"
+    if topic.startswith(prefix) and topic.endswith(suffix):
+        try:
+            return agent_id_for_topic_address(topic[len(prefix) : -len(suffix)])
+        except ValueError:
+            return None
+    return None
+
+
 class RecordView:
     """In-memory state built by applying records in log order."""
 
-    def __init__(self) -> None:
+    def __init__(self, topics: TopicMap = DEFAULT_TOPICS) -> None:
+        self.topics = topics
         self.conversation_of: dict[str, tuple[str, str]] = {}
         self.seen_messages: set[tuple[str, str]] = set()
         self.presence_state: dict[str, str] = {}
@@ -446,7 +457,10 @@ class RecordView:
 
     def _apply_message(self, record: dict[str, Any]) -> list[tuple[str, str]]:
         env = record["envelope"]
+        topic = str(record["topic"])
         msg_id = str(env["id"])
+        if (topic, msg_id) in self.seen_messages:
+            return []  # a duplicated log line renders once
         from_agent = str(env["from"])
         to = str(env["to"])
         when = _parse_time(env["ts"])
@@ -454,7 +468,6 @@ class RecordView:
         origin = env.get("origin")
         in_reply_to = env.get("in_reply_to")
         body = str(env.get("body") or "")
-        topic = str(record["topic"])
 
         key = self.conversation_of.get(in_reply_to) if in_reply_to else None
         if key is None:
@@ -467,14 +480,26 @@ class RecordView:
             parts.append(
                 f"# Conversation {_span(key[1])}\n\n- origin: {_span(key[0])}\n\n"
             )
-        target = "broadcast" if to == "broadcast" else _span(to)
+
+        def target_for(value: str) -> str:
+            return BROADCAST_AGENT_ID if value == BROADCAST_AGENT_ID else _span(value)
+
+        # The topic is what the broker routed on; the envelope's `to` is the
+        # sender's claim, so a disagreement is shown, not hidden.
+        recipient = _topic_recipient(self.topics, topic)
+        heading_to = target_for(recipient) if recipient is not None else _span(topic)
+        mismatch = recipient != to
+        if mismatch:
+            heading_to += f" \u26a0 (envelope to: {target_for(to)})"
         parts.append(
             f"### {when.strftime('%Y-%m-%d %H:%M:%S')} UTC · "
-            f"{_span(from_agent)} → {target}\n"
+            f"{_span(from_agent)} → {heading_to}\n"
             f"- subject: {_span(env.get('subject'))}\n"
             f"- hops: {hops}\n"
             f"- id: {_span(msg_id)}\n"
         )
+        if mismatch:
+            parts.append(f"- topic: {_span(topic)}\n")
         if is_new and in_reply_to:
             parts.append(f"- in reply to: {_span(in_reply_to)} (not in this record)\n")
         parts.append(f"- excerpt: {excerpt(body)}\n\n")
@@ -486,7 +511,7 @@ class RecordView:
 
     # -- presence and directory --
 
-    def _day_header(self, name: str, day: str) -> str:
+    def _day_header(self, day: str) -> str:
         if day in self._days:
             return ""
         self._days.add(day)
@@ -502,7 +527,7 @@ class RecordView:
         if address:
             line += f" at {_span(address)}"
         line += f" {detail}\n"
-        return name, self._day_header(name, day) + line
+        return name, self._day_header(day) + line
 
     @staticmethod
     def _address(record: dict[str, Any]) -> str:
@@ -550,10 +575,15 @@ def append_markdown(record_dir: str | Path, name: str, text: str) -> None:
         os.close(fd)
 
 
-def render_record(record_dir: str | Path) -> None:
-    """Rewrite every markdown file from the JSONL, atomically per file."""
+def render_record(
+    record_dir: str | Path, *, topics: TopicMap = DEFAULT_TOPICS
+) -> RecordView:
+    """Rewrite every markdown file from the JSONL, atomically per file.
+
+    Returns the view built on the way, so a caller needs no second read.
+    """
     record_dir = check_record_dir(record_dir)
-    view = RecordView()
+    view = RecordView(topics)
     chunks: dict[str, list[str]] = {}
     for record in iter_records(record_dir):
         for name, text in view.apply(record):
@@ -591,6 +621,7 @@ def render_record(record_dir: str | Path) -> None:
             except FileNotFoundError:
                 pass
             raise
+    return view
 
 
 # ---------------------------------------------------------------------------
@@ -653,7 +684,7 @@ class Observer:
         self.clock = clock or _utc_now
         self.max_bytes = max_bytes
         self.log: RecordLog | None = None
-        self.view = RecordView()
+        self.view = RecordView(topics)
 
     def qos_subscriptions(self) -> list[tuple[str, int]]:
         """Every (topic filter, QoS) the observer subscribes to.
@@ -685,14 +716,8 @@ class Observer:
 
     def open(self) -> None:
         """Open the log, rebuild the view from it and re-render the markdown."""
-        self.log = RecordLog(
-            self.record_dir, max_bytes=self.max_bytes, clock=self.clock
-        )
-        view = RecordView()
-        for record in iter_records(self.record_dir):
-            view.apply(record)
-        self.view = view
-        render_record(self.record_dir)
+        self.log = RecordLog(self.record_dir, max_bytes=self.max_bytes)
+        self.view = render_record(self.record_dir, topics=self.topics)
 
     # -- handling --
 
