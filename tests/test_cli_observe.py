@@ -210,6 +210,32 @@ def test_readme_says_what_a_down_observer_can_lose():
     assert "max_queued_messages" in section
 
 
+def test_observe_reports_missing_manual_ack_with_exit_2(tmp_path):
+    from swarmbus.runtime import _ManualAckUnavailable
+
+    with patch("swarmbus.cli.Observer") as observer:
+        observer.return_value.run = AsyncMock(
+            side_effect=_ManualAckUnavailable(
+                "installed Paho client does not support manual ACK"
+            )
+        )
+        result = CliRunner().invoke(
+            main,
+            ["observe", "--agent-id", "recorder", "--record-dir", str(tmp_path)],
+        )
+
+    assert result.exit_code == 2
+    assert "manual ACK" in result.output
+    assert isinstance(result.exception, SystemExit)
+
+
+def test_observe_help_names_its_exit_on_persistent_write_errors():
+    result = _run("observe", "--help")
+
+    assert result.exit_code == 0
+    assert "consecutive" in result.output
+
+
 def test_observe_help_names_its_options_and_the_recorder_capability():
     result = _run("observe", "--help")
 

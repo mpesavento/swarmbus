@@ -561,3 +561,111 @@ def test_open_reads_the_log_once(tmp_path):
     assert spy.call_count == 1
     assert ("agents/bob/inbox", msg.id) in again.view.seen_messages
     assert list((tmp_path / "rec").glob("conversation-*.md"))
+
+
+# --- persistent local errors end the run -------------------------------------
+
+
+async def test_a_permission_error_during_a_run_exits_without_reconnecting(tmp_path):
+    from swarmbus.observe import RecordLog, RecordPermissionError
+
+    msg = _msg("alice", "bob")
+    first = _FakeClient([_delivery("agents/bob/inbox", msg.to_json(), 3)])
+    second = _FakeClient([])
+    observer = _observer(tmp_path)
+
+    with (
+        patch(
+            "swarmbus.observe.aiomqtt.Client", side_effect=[first, second]
+        ) as client_cls,
+        patch.object(
+            RecordLog,
+            "append",
+            side_effect=RecordPermissionError("record file is mode 0o644; chmod 600"),
+        ),
+    ):
+        with pytest.raises(RecordPermissionError):
+            await observer.run(reconnect_initial=0.01, reconnect_max=0.02)
+
+    assert client_cls.call_count == 1
+    assert first._client.acks == []
+    assert second.published == []
+    states = [
+        json.loads(payload)["state"]
+        for topic, payload, _qos, _retain in first.published
+        if topic == "agents/recorder/presence"
+    ]
+    assert states == ["online", "offline"]
+
+
+async def test_a_persistent_write_error_gives_up_after_bounded_retries(tmp_path):
+    import errno
+
+    from swarmbus.observe import RecordLog, RecordWriteError
+
+    msg = _msg("alice", "bob")
+    fakes = [
+        _FakeClient([_delivery("agents/bob/inbox", msg.to_json(), n)])
+        for n in range(1, 5)
+    ]
+    observer = _observer(tmp_path)
+
+    with (
+        patch("swarmbus.observe.aiomqtt.Client", side_effect=fakes) as client_cls,
+        patch.object(
+            RecordLog,
+            "append",
+            side_effect=OSError(errno.ENOSPC, "No space left on device"),
+        ),
+    ):
+        with pytest.raises(RecordWriteError) as info:
+            await observer.run(
+                reconnect_initial=0.01, reconnect_max=0.02, max_write_failures=3
+            )
+
+    assert isinstance(info.value, OSError)
+    assert "3" in str(info.value)
+    assert "No space left on device" in str(info.value)
+    assert client_cls.call_count == 3
+    assert all(fake._client.acks == [] for fake in fakes)
+
+
+async def test_a_successful_write_resets_the_write_failure_count(tmp_path):
+    from swarmbus.observe import RecordLog
+
+    a = _msg("alice", "bob", body="first")
+    b = _msg("alice", "bob", body="second")
+
+    def deliver(*msgs):
+        return _FakeClient(
+            [_delivery("agents/bob/inbox", m.to_json(), i) for i, m in enumerate(msgs)]
+        )
+
+    fakes = [
+        deliver(a),
+        deliver(a),
+        deliver(a, b),
+        deliver(b),
+        deliver(b),
+        _FakeClient([]),
+    ]
+    real_append = RecordLog.append
+    calls = {"n": 0}
+
+    def flaky(self, record):
+        calls["n"] += 1
+        if calls["n"] in (1, 2, 4, 5):
+            raise OSError("disk hiccup")
+        return real_append(self, record)
+
+    observer = _observer(tmp_path)
+    with (
+        patch("swarmbus.observe.aiomqtt.Client", side_effect=fakes),
+        patch.object(RecordLog, "append", flaky),
+    ):
+        await observer.run(
+            reconnect_initial=0.01, reconnect_max=0.02, max_write_failures=3
+        )
+
+    ids = sorted(r["envelope"]["id"] for r in _records(tmp_path / "rec"))
+    assert ids == sorted([a.id, b.id])
