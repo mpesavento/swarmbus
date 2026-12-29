@@ -147,14 +147,41 @@ def test_subscriptions_sit_under_a_topic_root(tmp_path):
     }
 
 
-async def test_run_subscribes_at_qos1_on_a_persistent_session(tmp_path):
+async def test_run_subscribes_messages_at_qos1_and_state_at_qos0_on_a_persistent_session(
+    tmp_path,
+):
     fake, client_cls = await _run(_observer(tmp_path), [])
     assert {topic for topic, _ in fake.subscribed} == DEFAULT_FILTERS
-    assert {qos for _, qos in fake.subscribed} == {1}
+    assert dict(fake.subscribed) == {
+        "agents/+/inbox": 1,
+        "agents/+/+/inbox": 1,
+        "agents/broadcast": 1,
+        "agents/+/presence": 0,
+        "agents/+/+/presence": 0,
+        "swarmbus/registry/+": 0,
+        "swarmbus/registry/+/+": 0,
+    }
+    assert len(fake.subscribed) == 7
     kwargs = client_cls.call_args.kwargs
     assert kwargs["identifier"] == "swarmbus-recorder"
     assert kwargs["clean_session"] is False
     assert fake._client.enabled is True  # manual ack on before connecting
+
+
+async def test_a_rooted_run_subscribes_state_at_qos0(tmp_path):
+    from swarmbus.topics import TopicMap
+
+    observer = _observer(tmp_path, topics=TopicMap(root="fleet"))
+    fake, _ = await _run(observer, [])
+    assert dict(fake.subscribed) == {
+        "fleet/agents/+/inbox": 1,
+        "fleet/agents/+/+/inbox": 1,
+        "agents/broadcast": 1,
+        "fleet/agents/+/presence": 0,
+        "fleet/agents/+/+/presence": 0,
+        "fleet/swarmbus/registry/+": 0,
+        "fleet/swarmbus/registry/+/+": 0,
+    }
 
 
 async def test_run_session_id_carries_the_topic_root(tmp_path):

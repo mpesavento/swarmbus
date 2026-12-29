@@ -191,6 +191,25 @@ def test_observe_reports_a_loose_record_dir_with_exit_2(tmp_path):
     assert "chmod 700" in result.output
 
 
+def test_security_doc_names_the_broker_queue_settings_for_the_observer():
+    text = (ROOT / "docs" / "security.md").read_text()
+    section = text.split("### An observer login")[1].split("### Broker config")[0]
+    for name in (
+        "persistence true",
+        "max_queued_messages",
+        "max_queued_bytes",
+        "queue_qos0_messages",
+    ):
+        assert name in section
+
+
+def test_readme_says_what_a_down_observer_can_lose():
+    text = (ROOT / "README.md").read_text()
+    section = text.split("## Recording the bus")[1].split("## Troubleshooting")[0]
+    assert "QoS 0" in section
+    assert "max_queued_messages" in section
+
+
 def test_observe_help_names_its_options_and_the_recorder_capability():
     result = _run("observe", "--help")
 
