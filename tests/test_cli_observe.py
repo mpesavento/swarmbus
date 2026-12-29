@@ -236,6 +236,41 @@ def test_observe_help_names_its_exit_on_persistent_write_errors():
     assert "consecutive" in result.output
 
 
+def test_record_show_prints_reply_to_and_content_type(tmp_path):
+    from swarmbus.observe import RecordLog, message_record
+
+    record_dir = tmp_path / "rec"
+    log = RecordLog(record_dir)
+    rich = AgentMessage.create(
+        from_="planner",
+        to="coder",
+        subject="s",
+        body="b",
+        content_type="text/markdown",
+        reply_to="planner-desk",
+    )
+    plain = AgentMessage.create(from_="planner", to="coder", subject="s", body="b")
+    log.append(message_record(rich, "agents/coder/inbox", T0))
+    log.append(message_record(plain, "agents/coder/inbox", T0))
+
+    first = _run("record", "show", "--record-dir", str(record_dir), rich.id)
+    second = _run("record", "show", "--record-dir", str(record_dir), plain.id)
+
+    assert first.exit_code == 0, first.output
+    assert "reply_to: planner-desk" in first.output
+    assert "content-type: text/markdown" in first.output
+    assert second.exit_code == 0, second.output
+    assert "content-type: text/plain" in second.output
+    assert "reply_to:" not in second.output
+
+
+def test_readme_says_a_reused_id_on_one_topic_is_dropped():
+    text = (ROOT / "README.md").read_text()
+    section = text.split("## Recording the bus")[1].split("## Troubleshooting")[0]
+    assert "dropped as a duplicate" in section
+    assert "no capabilities field" in section
+
+
 def test_observe_help_names_its_options_and_the_recorder_capability():
     result = _run("observe", "--help")
 
