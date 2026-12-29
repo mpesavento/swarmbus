@@ -197,6 +197,27 @@ Start each session with `--agent-id <login>__<session>`, `--topic-address <login
 - **Registry maintenance.** Add `topic readwrite agents/+/+/presence` and `topic readwrite swarmbus/registry/+/+` to the `maintenance` block, or `registry-gc` cannot clear a session's records.
 - **With a topic root**, put the root in front of every line, as above.
 
+### An observer login
+
+`swarmbus observe` records what its login can read, so the login is the whole filter. Give it a read-only block of its own. For a login named `recorder`:
+
+```
+user recorder
+topic read agents/+/inbox
+topic read agents/+/+/inbox
+topic read agents/+/presence
+topic read agents/+/+/presence
+topic read swarmbus/registry/+
+topic read swarmbus/registry/+/+
+topic read agents/broadcast
+```
+
+- **The login must equal the observer's `--agent-id`.** The `pattern` lines from the recipe above then give it its own presence and its own registry record (the one that carries the `recorder` capability), and that is all it may publish. It gets no inbox and no broadcast write, so it cannot send anything.
+- **It records only what these lines let it read.** Drop the `+/+` lines to leave two-level addresses out, or the presence and registry lines to record messages only. Nothing is filtered inside swarmbus.
+- **Its own records.** It reads its own presence and registry topics through the `+` wildcards and skips them. They never reach the record.
+- **With a topic root**, put the root in front of every line except `agents/broadcast`, and pass the same root with `--topic-root`.
+- The record holds message bodies. Keep `--record-dir` at mode 0700; the observer refuses a directory or file with group or other permission bits.
+
 ### Broker config
 
 ```
@@ -228,6 +249,7 @@ mosquitto 2.x warns about a password or ACL file it does not own or that others 
 | `swarmbus send`, `read`, `watch` | `SWARMBUS_BROKER_USERNAME` / `SWARMBUS_BROKER_PASSWORD`, or `--username` / `--password`. The username must equal `--agent-id`. Prefer the env vars, because flags show in `ps`. |
 | `swarmbus mcp-server` | The same two env vars in the MCP host's `env` block for the server, or the flags in its `args`. |
 | `swarmbus list`, `swarmbus doctor` | Any agent's login. They only read presence. |
+| `swarmbus observe` | Its own read-only observer login (see "An observer login" above); the username must equal `--agent-id`. |
 | `swarmbus registry-list`, `registry-gc`, `registry-forget` | The dedicated `maintenance` login. It can read and tombstone registry/presence records, so do not reuse it for an agent runtime. |
 | any `swarmbus` command, from the config file | The config file (`~/.swarmbus/config.ini`, `--config`, `SWARMBUS_CONFIG`) can hold `[broker] username` and `[broker] password`, below the flags and env vars. A file containing `[broker] password` must have no group or other permission bits (normally mode 0600 or 0400); otherwise the CLI exits 2. Prefer `SWARMBUS_BROKER_PASSWORD`. See [configuration.md](configuration.md). |
 

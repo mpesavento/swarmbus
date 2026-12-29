@@ -18,6 +18,9 @@ If **any** of the above is "yes", the bullet spells out the mitigation a running
 
 ## [Unreleased]
 
+### Added
+- **`swarmbus observe` and `swarmbus record show`** (#127). `observe` runs an ordinary peer with a persistent session that subscribes to every inbox (one- and two-level), broadcast, presence and registry topic its broker login may read, and appends each event to `record.jsonl` in `--record-dir`. From that log it renders one markdown file per conversation (`conversation-*.md`) and one per UTC day of presence and directory changes (`presence-YYYY-MM-DD.md`). It announces itself with the `recorder` capability in its retained registry record and does not record its own presence. The log rotates at 64 MiB or a new month to `record-YYYY-MM[-N].jsonl` and nothing is deleted. The directory is created 0700 and its files 0600; a looser directory or file is refused, and a failed append is rolled back so a redelivered message is never glued onto a torn line. A message is acknowledged only after it is written. Markdown shows every peer-supplied value, a body excerpt of at most 280 characters included, inside an inline code span. `record show --record-dir <dir> <id>` prints the full body, across rotated files, in the same `[UNTRUSTED PEER BODY …]` frame `read` uses. `--agent-id` is never taken from `[agent] id` in the config file, because that is the host agent's id. See "Recording the bus" in the README and "An observer login" in `docs/security.md`.
+
 ### Changed
 - **`swarmbus send` prints the message id.** It now prints `Sent to <to> (message_id <id>)` instead of `Sent to <to>`, so a shell sender can match a reply's `in_reply_to`. A script that compares the output to exactly `Sent to <to>` must be updated (#113). `AgentBus.send` returns the published envelope's `id` (it returned `None`), which is compatible for callers that ignore the result.
 - **`inbox_state` reports a degraded store instead of raising** (#114). When the pending-metadata query fails, the private RPC returns its usual response with `runtime_state: "store-degraded"` (`"fatal"` when the runtime has already failed), `pending_count: 0`, empty `pending_messages` and `truncated: false`; it used to return a `StoreUnavailable` error. The failed read leaves the runtime's own state alone, and the cursor does not move forward: a current cursor comes back unchanged, so the next poll re-reads instead of waiting. A runtime that is itself store-degraded still fails `inbox_state` with `StoreUnavailable`, as before.
@@ -28,8 +31,8 @@ If **any** of the above is "yes", the bullet spells out the mitigation a running
 
 ### Wire-compat
 1. **Envelope shape — no change.**
-2. **Topic layout — no change.**
-3. **Retain/QoS defaults — no change.**
+2. **Topic layout — no change.** The observer only subscribes to existing topics with wildcards and publishes its own presence and registry record.
+3. **Retain/QoS defaults — no change.** It subscribes at QoS 1, and its retained presence and registry publishes are the ones every agent makes. Its registry record carries `capabilities: ["recorder"]`, a field that record already has.
 4. **MCP tool contract — no change.** The MCP tools and the local RPC contract are unchanged. `inbox_state` is not an MCP tool, and the private RPC stays at schema version 2 with the same response fields. A controller that relied on the `StoreUnavailable` error must now read `runtime_state` to tell a degraded snapshot from an empty inbox. `registry-forget`'s JSON report gains `residual_addresses`, which is CLI output and not an MCP tool.
 
 ---
