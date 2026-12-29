@@ -39,6 +39,7 @@ COPY scripts/ scripts/
 COPY docs/ docs/
 COPY examples/ examples/
 COPY systemd/ systemd/
+COPY changelog.d/ changelog.d/
 COPY .github/ .github/
 COPY .claude-plugin/ .claude-plugin/
 COPY plugins/ plugins/

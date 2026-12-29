@@ -606,6 +606,10 @@ Messages over a queue cap are dropped by the broker. A per-client publish-rate l
 
 Walk-through at [docs/agent-onboarding.md](docs/agent-onboarding.md). Linear steps: pick agent-id → install → setup script → `install-systemd.sh` → `swarmbus doctor` → self-probe → announce.
 
+## Contributing
+
+Do not edit `CHANGELOG.md` in a PR. Add a fragment `changelog.d/<issue>.md` with your entries and the four wire-compat answers instead; the format is in [changelog.d/README.md](changelog.d/README.md), and CI checks it with `scripts/fold_changelog.py --check`. At release, run `scripts/fold_changelog.py <version>` in the release PR to fold the fragments into `CHANGELOG.md`.
+
 ## License
 
 MIT
