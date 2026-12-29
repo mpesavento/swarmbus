@@ -456,6 +456,8 @@ def send(
     Exit 0 when sent; 2 on a usage, state db or broker error; 3, sending
     nothing, when this message's hops would be past --hop-limit (the
     receiver would hold it and trip you; --force sends it anyway).
+    On success it prints `Sent to <to> (message_id <id>)`; a reply to that
+    message carries the id as `in_reply_to`.
     """
     if body is not None and body_file is not None:
         raise click.UsageError("--body and --body-file are mutually exclusive")
@@ -531,7 +533,7 @@ def send(
 
     resolved_outbox = _resolve_outbox(outbox, agent_id, _config().outbox_path)
     try:
-        asyncio.run(bus.send(
+        message_id = asyncio.run(bus.send(
             to=to_agent,
             subject=subject,
             body=body,
@@ -550,7 +552,7 @@ def send(
         sys.exit(2)
     except ValidationError as exc:
         raise click.UsageError(f"invalid message: {sanitize_field(exc)}")
-    click.echo(f"Sent to {to_agent}")
+    click.echo(f"Sent to {to_agent} (message_id {message_id})")
 
 
 @main.command()

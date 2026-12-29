@@ -31,6 +31,22 @@ def test_send_inline_body(tmp_path):
     assert call_kwargs["reply_to"] is None
 
 
+def test_send_prints_the_message_id():
+    runner = CliRunner()
+    with patch("swarmbus.cli.AgentBus") as MockBus:
+        instance = MockBus.return_value
+        instance.send = AsyncMock(return_value="msg-123")
+        result = runner.invoke(main, [
+            "send",
+            "--agent-id", "sparrow",
+            "--to", "wren",
+            "--subject", "x",
+            "--body", "y",
+        ])
+    assert result.exit_code == 0, result.output
+    assert "Sent to wren (message_id msg-123)" in result.output
+
+
 def test_send_outbox_flag_passed_through():
     runner = CliRunner()
     with patch("swarmbus.cli.AgentBus") as MockBus:

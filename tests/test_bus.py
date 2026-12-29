@@ -66,6 +66,29 @@ async def test_send_publishes_to_correct_topic():
 
 
 @pytest.mark.asyncio
+async def test_send_returns_the_published_envelope_id():
+    bus = AgentBus(agent_id="sparrow", broker="localhost")
+
+    published = []
+
+    class FakeClient:
+        async def __aenter__(self):
+            return self
+        async def __aexit__(self, *_):
+            pass
+        async def publish(self, topic, payload, qos=0, retain=False):
+            published.append(payload)
+
+    with patch("swarmbus.bus.aiomqtt.Client", return_value=FakeClient()):
+        returned = await bus.send(to="wren", subject="hello", body="world")
+
+    assert len(published) == 1
+    assert isinstance(returned, str)
+    assert returned
+    assert returned == json.loads(published[0])["id"]
+
+
+@pytest.mark.asyncio
 async def test_async_context_manager_reuses_single_client():
     """Two sends inside `async with` must share one MQTT client."""
     bus = AgentBus(agent_id="sparrow", broker="localhost")

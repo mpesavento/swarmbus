@@ -21,11 +21,17 @@ If **any** of the above is "yes", the bullet spells out the mitigation a running
 ### Added
 - **`swarmbus observe` and `swarmbus record show`** (#127). `observe` runs an ordinary peer with a persistent session that subscribes to every inbox (one- and two-level), broadcast, presence and registry topic its broker login may read, and appends each event to `record.jsonl` in `--record-dir`. From that log it renders one markdown file per conversation (`conversation-*.md`) and one per UTC day of presence and directory changes (`presence-YYYY-MM-DD.md`). It announces itself with the `recorder` capability in its retained registry record and does not record its own presence. The log rotates at 64 MiB or a new month to `record-YYYY-MM[-N].jsonl` and nothing is deleted. The directory is created 0700 and its files 0600; a looser directory or file is refused, and a failed append is rolled back so a redelivered message is never glued onto a torn line. A message is acknowledged only after it is written. Markdown shows every peer-supplied value, a body excerpt of at most 280 characters included, inside an inline code span. `record show --record-dir <dir> <id>` prints the full body, across rotated files, in the same `[UNTRUSTED PEER BODY …]` frame `read` uses. `--agent-id` is never taken from `[agent] id` in the config file, because that is the host agent's id. See "Recording the bus" in the README and "An observer login" in `docs/security.md`.
 
+### Changed
+- **`swarmbus send` prints the message id.** It now prints `Sent to <to> (message_id <id>)` instead of `Sent to <to>`, so a shell sender can match a reply's `in_reply_to`. A script that compares the output to exactly `Sent to <to>` must be updated (#113). `AgentBus.send` returns the published envelope's `id` (it returned `None`), which is compatible for callers that ignore the result.
+
+### Fixed
+- **A local RPC schema mismatch names the daemon.** A session that meets a daemon on an older local RPC schema now names the daemon's pid and says to stop it, instead of a bare protocol error (#113).
+
 ### Wire-compat
 1. **Envelope shape — no change.**
 2. **Topic layout — no change.** The observer only subscribes to existing topics with wildcards and publishes its own presence and registry record.
 3. **Retain/QoS defaults — no change.** It subscribes at QoS 1, and its retained presence and registry publishes are the ones every agent makes. Its registry record carries `capabilities: ["recorder"]`, a field that record already has.
-4. **MCP tool contract — no change.**
+4. **MCP tool contract — no change.** The MCP tools and the local RPC contract are unchanged.
 
 ---
 
