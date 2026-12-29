@@ -35,6 +35,7 @@ logger = logging.getLogger(__name__)
 RECORD_MAX_BYTES = 64 * 1024 * 1024
 EXCERPT_CHARS = 280
 RECORDER_CAPABILITY = "recorder"
+MAX_WRITE_FAILURES = 5
 MESSAGE_QOS = 1  # inboxes and broadcast: the broker queues them while we are down
 STATE_QOS = 0  # presence and registry: heartbeats must not fill that queue
 ACTIVE_LOG = "record.jsonl"
@@ -47,6 +48,10 @@ _NO_VALUE = "(none)"
 
 class RecordPermissionError(PermissionError):
     """The record dir or one of its files is not private to this user."""
+
+
+class RecordWriteError(OSError):
+    """Writing the record kept failing; the observer gave up."""
 
 
 def _utc_now() -> datetime:
@@ -846,9 +851,19 @@ class Observer:
     # -- the connection --
 
     async def run(
-        self, reconnect_initial: float = 1.0, reconnect_max: float = 60.0
+        self,
+        reconnect_initial: float = 1.0,
+        reconnect_max: float = 60.0,
+        max_write_failures: int = MAX_WRITE_FAILURES,
     ) -> None:
-        """Record until the message stream ends; reconnect on broker errors."""
+        """Record until the message stream ends; reconnect on broker errors.
+
+        A write error leaves the message unacknowledged and reconnects with a
+        growing delay, so the broker redelivers it. A record dir or file that
+        is no longer private (`RecordPermissionError`) ends the run at once.
+        After `max_write_failures` consecutive failed writes the run raises
+        `RecordWriteError`; a successful write resets that count.
+        """
         self.open()
         bus = self.bus
         topics = self.topics
@@ -862,6 +877,7 @@ class Observer:
         )
         started_at = datetime.now(timezone.utc)
         backoff = reconnect_initial
+        write_failures = 0
         while True:
             client_cm = aiomqtt.Client(
                 bus.broker,
@@ -883,24 +899,34 @@ class Observer:
                 ):
                     for topic_filter, qos in self.qos_subscriptions():
                         await client.subscribe(topic_filter, qos=qos)
-                    backoff = reconnect_initial
+                    if write_failures == 0:
+                        backoff = reconnect_initial
                     async for mqtt_msg in client.messages:
                         try:
-                            ackable = self.handle(
-                                str(mqtt_msg.topic), mqtt_msg.payload
-                            )
+                            self.handle(str(mqtt_msg.topic), mqtt_msg.payload)
+                        except RecordPermissionError:
+                            raise  # not private any more: reconnecting won't fix it
                         except OSError as exc:
+                            write_failures += 1
+                            if write_failures >= max_write_failures:
+                                raise RecordWriteError(
+                                    f"record write failed {write_failures} times "
+                                    f"in a row; giving up: {exc}"
+                                ) from exc
                             # Unacknowledged: the broker redelivers it, and
                             # everything queued behind it, on reconnect.
                             logger.error(
-                                "record write failed on %s; reconnecting: %s",
+                                "record write failed on %s (%d of %d); "
+                                "reconnecting in %.1fs: %s",
                                 sanitize_field(mqtt_msg.topic),
+                                write_failures,
+                                max_write_failures,
+                                backoff,
                                 exc,
                             )
                             left = True
                             break
-                        if not ackable:
-                            continue
+                        write_failures = 0
                         try:
                             adapter.ack(mqtt_msg)
                         except AcknowledgementError as exc:

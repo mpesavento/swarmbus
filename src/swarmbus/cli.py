@@ -24,6 +24,7 @@ from .handlers.file_bridge import FileBridgeHandler
 from .handlers.direct_invoke import DEFAULT_INVOKE_TIMEOUT, DirectInvocationHandler
 from .handlers.persistent import PersistentListenerHandler
 from .maintenance import RegistryMaintenance
+from .runtime import _ManualAckUnavailable
 from .observe import RECORDER_CAPABILITY, Observer, check_record_dir, find_messages
 from .local_rpc import (
     LocalRPCDaemonMismatch,
@@ -3269,6 +3270,10 @@ def observe(
     every event to record.jsonl in --record-dir, the source of truth, and renders
     one markdown file per conversation plus one per day of presence from it.
     Give it a read-only login (see "An observer login" in docs/security.md).
+
+    It exits 2 when the record dir or a record file is not private, at
+    startup or during a run, when the installed MQTT stack cannot
+    acknowledge manually, or after 5 consecutive failed writes to the record.
     """
     try:
         password = _maintenance_password(password, password_file)
@@ -3293,6 +3298,9 @@ def observe(
         asyncio.run(observer.run())
     except KeyboardInterrupt:
         click.echo("\n[swarmbus] shutting down")
+    except _ManualAckUnavailable as exc:
+        click.echo(f"[swarmbus] cannot record: {exc}", err=True)
+        sys.exit(2)
     except (OSError, ValueError) as exc:
         click.echo(f"[swarmbus] {exc}", err=True)
         sys.exit(2)
