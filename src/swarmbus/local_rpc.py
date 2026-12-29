@@ -331,13 +331,71 @@ class LocalRuntimeProxy:
             except OSError:
                 pass
 
-        if response.get("schema_version") != SCHEMA_VERSION:
+        theirs = response.get("schema_version")
+        if theirs != SCHEMA_VERSION:
+            if isinstance(theirs, int) and not isinstance(theirs, bool):
+                raise await self._schema_mismatch(theirs)
             raise LocalRPCProtocolError("unsupported RPC response schema_version")
         if response.get("ok") is True:
             return response.get("result")
         if response.get("ok") is False:
             raise _remote_error(response.get("error"))
         raise LocalRPCProtocolError("RPC response is missing boolean ok")
+
+    async def _schema_mismatch(self, schema: int) -> LocalRPCDaemonMismatch:
+        """Build the error for a daemon on another RPC schema; never raises it.
+
+        An older daemon's error reply carries no pid, so one ping in the
+        daemon's own schema asks for it. This does not use `_call`, which
+        would meet the same mismatch and recurse.
+        """
+        pid: int | None = None
+        version = "?"
+        try:
+            reader, writer = await asyncio.open_unix_connection(
+                str(self.socket_path)
+            )
+            try:
+                await _write_frame(
+                    writer,
+                    {"schema_version": schema, "operation": "ping", "params": {}},
+                )
+                reply = await asyncio.wait_for(
+                    _read_frame(reader), timeout=_PROBE_TIMEOUT_SECONDS
+                )
+            finally:
+                writer.close()
+                try:
+                    await writer.wait_closed()
+                except OSError:
+                    pass
+        except (LocalRPCError, OSError, asyncio.TimeoutError):
+            reply = None
+        result = reply.get("result") if isinstance(reply, dict) else None
+        daemon = result.get("daemon") if isinstance(result, dict) else None
+        if isinstance(reply, dict) and reply.get("ok") is True and isinstance(
+            daemon, dict
+        ):
+            found = daemon.get("pid")
+            if isinstance(found, int) and not isinstance(found, bool) and found > 0:
+                pid = found
+            seen = daemon.get("version")
+            if isinstance(seen, str) and seen.isprintable() and len(seen) <= 64:
+                version = seen
+        if pid is not None:
+            return LocalRPCDaemonMismatch(
+                f"the swarmbus daemon at {self.socket_path} (pid {pid}, "
+                f"swarmbus {version}) speaks local RPC schema {schema}; this "
+                f"session speaks schema {SCHEMA_VERSION}. Stop it with "
+                f"`kill {pid}` (it shuts down cleanly on SIGTERM), then start "
+                "this session again."
+            )
+        return LocalRPCDaemonMismatch(
+            f"the swarmbus daemon at {self.socket_path} speaks local RPC "
+            f"schema {schema}; this session speaks schema {SCHEMA_VERSION}, "
+            "and it reports no pid. Stop that mcp-daemon, then start this "
+            "session again."
+        )
 
     async def runtime_status(self) -> dict[str, Any]:
         result = await self._call("ping", {})
@@ -968,6 +1026,9 @@ def ensure_daemon(
 
     A daemon that is already running must carry this session's settings and
     swarmbus version, or LocalRPCDaemonMismatch names the differing fields.
+    It must also speak this session's local RPC schema, or
+    LocalRPCDaemonMismatch names both schemas and, when the daemon reports
+    one, its pid.
     """
     socket_path = Path(socket_path)
     log_path = Path(log_path)

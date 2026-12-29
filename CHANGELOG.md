@@ -18,14 +18,18 @@ If **any** of the above is "yes", the bullet spells out the mitigation a running
 
 ## [Unreleased]
 
+### Changed
+- **`swarmbus send` prints the message id.** It now prints `Sent to <to> (message_id <id>)` instead of `Sent to <to>`, so a shell sender can match a reply's `in_reply_to`. A script that compares the output to exactly `Sent to <to>` must be updated (#113). `AgentBus.send` returns the published envelope's `id` (it returned `None`), which is compatible for callers that ignore the result.
+
 ### Fixed
+- **A local RPC schema mismatch names the daemon.** A session that meets a daemon on an older local RPC schema now names the daemon's pid and says to stop it, instead of a bare protocol error (#113).
 - **`registry-forget` reports what it actually removed** (#103). When the agent's other address (`a__b` vs `a/b`) holds a retained record the command cannot read, the report now lists every address it left retained state at in a new `residual_addresses` field. Without `--topic-address`, a run that leaves one behind reports `partial: true` and `deleted: false` and exits non-zero, with or without `--force-online`. An unreadable record at the other address now counts as a sibling not confirmed offline, so the persistent MQTT session is kept and `session_destroyed` stays `false`, as it already did for a live sibling. `session_destroyed` is `true` only after the clean-session connection under the agent's own client id has published its tombstones and disconnected.
 
 ### Wire-compat
-1. **Envelope shape** — no change.
-2. **Topic layout** — no change.
-3. **Retain/QoS defaults** — no change.
-4. **MCP tool contract** — no change. `registry-forget`'s JSON report gains `residual_addresses`, which is CLI output and not an MCP tool.
+1. **Envelope shape — no change.**
+2. **Topic layout — no change.**
+3. **Retain/QoS defaults — no change.**
+4. **MCP tool contract — no change.** `registry-forget`'s JSON report gains `residual_addresses`, which is CLI output and not an MCP tool.
 
 ---
 

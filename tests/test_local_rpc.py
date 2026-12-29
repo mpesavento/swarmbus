@@ -357,14 +357,132 @@ async def test_directory_page_proxy_rejects_a_v1_daemon(tmp_path):
 
     async with await asyncio.start_unix_server(v1_daemon, path=socket_path):
         proxy = LocalRuntimeProxy(socket_path)
-        with pytest.raises(LocalRPCProtocolError, match="unsupported RPC response schema_version"):
+        with pytest.raises(LocalRPCDaemonMismatch, match="schema 1") as caught:
             await proxy.list_states_page(
                 include_offline=False, lifecycle=None, limit=50, cursor=None
             )
 
-    assert len(requests) == 1
+    assert len(requests) == 2
     assert requests[0]["schema_version"] == 2
     assert requests[0]["operation"] == "list_states_page"
+    assert requests[1] == {"schema_version": 1, "operation": "ping", "params": {}}
+    assert "kill" not in str(caught.value)
+
+
+def _v1_pid_daemon(pid):
+    """A fake schema-1 daemon whose ping reply carries `pid`."""
+
+    async def handler(reader, writer):
+        try:
+            request = await _read_frame(reader)
+            if request.get("schema_version") == 1 and request.get("operation") == "ping":
+                writer.write(_encode_frame({
+                    "schema_version": 1,
+                    "ok": True,
+                    "result": {
+                        "ready": True,
+                        "daemon": {"pid": pid, "version": "0.2.1", "settings": {}},
+                    },
+                }))
+            else:
+                writer.write(_encode_frame({
+                    "schema_version": 1,
+                    "ok": False,
+                    "error": {
+                        "code": "protocol_error",
+                        "message": "unsupported RPC schema_version",
+                    },
+                }))
+            await writer.drain()
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    return handler
+
+
+@pytest.mark.asyncio
+async def test_proxy_names_the_pid_of_a_daemon_on_another_schema(tmp_path):
+    socket_path = tmp_path / "v1.sock"
+    async with await asyncio.start_unix_server(
+        _v1_pid_daemon(4242), path=socket_path
+    ):
+        with pytest.raises(LocalRPCDaemonMismatch) as caught:
+            await LocalRuntimeProxy(socket_path).ping()
+
+    message = str(caught.value)
+    assert str(socket_path) in message
+    assert "pid 4242" in message
+    assert "swarmbus 0.2.1" in message
+    assert "schema 1" in message
+    assert f"schema {SCHEMA_VERSION}" in message
+    assert "kill 4242" in message
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bad_pid", ["4242; rm -rf ~", True, -1])
+async def test_proxy_mismatch_never_echoes_a_malformed_pid(tmp_path, bad_pid):
+    socket_path = tmp_path / "v1.sock"
+    async with await asyncio.start_unix_server(
+        _v1_pid_daemon(bad_pid), path=socket_path
+    ):
+        with pytest.raises(LocalRPCDaemonMismatch) as caught:
+            await LocalRuntimeProxy(socket_path).ping()
+
+    message = str(caught.value)
+    assert "reports no pid" in message
+    assert "kill" not in message
+    assert "rm -rf" not in message
+
+
+@pytest.mark.asyncio
+async def test_ensure_refuses_a_daemon_on_another_schema(tmp_path):
+    socket_path = tmp_path / "run" / "a.sock"
+    socket_path.parent.mkdir(mode=0o700)
+    marker = tmp_path / "marker"
+    argv = [
+        sys.executable,
+        "-c",
+        f"open({str(marker)!r}, 'w').write('ran')",
+    ]
+
+    async with await asyncio.start_unix_server(
+        _v1_pid_daemon(4242), path=socket_path
+    ):
+        with pytest.raises(LocalRPCDaemonMismatch) as caught:
+            await asyncio.to_thread(
+                ensure_daemon,
+                socket_path,
+                settings=_settings(),
+                daemon_argv=argv,
+                env=dict(os.environ),
+                log_path=tmp_path / "a.daemon.log",
+            )
+
+    assert "kill 4242" in str(caught.value)
+    assert not marker.exists()
+
+
+@pytest.mark.asyncio
+async def test_proxy_keeps_a_protocol_error_for_a_frame_without_schema_version(
+    tmp_path,
+):
+    socket_path = tmp_path / "v0.sock"
+
+    async def handler(reader, writer):
+        try:
+            await _read_frame(reader)
+            writer.write(_encode_frame({"ok": True, "result": {}}))
+            await writer.drain()
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    async with await asyncio.start_unix_server(handler, path=socket_path):
+        with pytest.raises(
+            LocalRPCProtocolError, match="unsupported RPC response schema_version"
+        ):
+            await LocalRuntimeProxy(socket_path).ping()
 
 
 @pytest.mark.asyncio
