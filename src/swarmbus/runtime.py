@@ -1035,9 +1035,34 @@ class ManagedMCPRuntime:
         try:
             metadata = await self.store.pending_metadata(limit=max_messages)
         except (OSError, sqlite3.Error) as exc:
-            raise StoreUnavailable(
-                f"could not read swarmbus inbox metadata: {exc}"
-            ) from exc
+            # Report the failed read through the existing health field rather
+            # than raising, so the controller still gets a diagnosable
+            # response. The runtime itself is not marked degraded, and no rows
+            # were seen, so the cursor does not advance past what was read.
+            logger.warning("could not read swarmbus inbox metadata: %s", exc)
+            status = await self.runtime_status()
+            runtime_state = (
+                status["state"]
+                if self._state is RuntimeState.FATAL
+                else RuntimeState.STORE_DEGRADED.value
+            )
+            degraded_generation = (
+                cursor_generation
+                if cursor is not None and not reset
+                else generation
+            )
+            return {
+                "cursor": {
+                    "instance_id": self._inbox_instance_id,
+                    "generation": degraded_generation,
+                },
+                "reset": reset,
+                "runtime_state": runtime_state,
+                "connected": status["connected"],
+                "pending_count": 0,
+                "pending_messages": [],
+                "truncated": False,
+            }
         messages = _bound_inbox_page(metadata["pending_messages"])
         status = await self.runtime_status()
         return {
