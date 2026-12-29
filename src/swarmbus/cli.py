@@ -3349,6 +3349,11 @@ def record_show(record_dir: str, message_id: str) -> None:
         click.echo(f"subject: {sanitize_field(env.get('subject'))}")
         click.echo(f"id: {sanitize_field(env.get('id'))}")
         click.echo(f"hops: {sanitize_field(env.get('hops', 0))}")
+        if env.get("reply_to"):
+            click.echo(f"reply_to: {sanitize_field(env['reply_to'])}")
+        click.echo(
+            f"content-type: {sanitize_field(env.get('content_type') or 'text/plain')}"
+        )
         if env.get("origin"):
             click.echo(f"origin: {sanitize_field(env['origin'])}")
         if env.get("in_reply_to"):
