@@ -19,7 +19,11 @@ If **any** of the above is "yes", the bullet spells out the mitigation a running
 ## [Unreleased]
 
 ### Changed
+- **`swarmbus send` prints the message id.** It now prints `Sent to <to> (message_id <id>)` instead of `Sent to <to>`, so a shell sender can match a reply's `in_reply_to`. A script that compares the output to exactly `Sent to <to>` must be updated (#113). `AgentBus.send` returns the published envelope's `id` (it returned `None`), which is compatible for callers that ignore the result.
 - **`inbox_state` reports a degraded store instead of raising** (#114). When the pending-metadata query fails, the private RPC returns its usual response with `runtime_state: "store-degraded"` (`"fatal"` when the runtime has already failed), `pending_count: 0`, empty `pending_messages` and `truncated: false`; it used to return a `StoreUnavailable` error. The failed read leaves the runtime's own state alone, and the cursor does not move forward: a current cursor comes back unchanged, so the next poll re-reads instead of waiting. A runtime that is itself store-degraded still fails `inbox_state` with `StoreUnavailable`, as before.
+
+### Fixed
+- **A local RPC schema mismatch names the daemon.** A session that meets a daemon on an older local RPC schema now names the daemon's pid and says to stop it, instead of a bare protocol error (#113).
 
 ### Wire-compat
 1. **Envelope shape — no change.**
