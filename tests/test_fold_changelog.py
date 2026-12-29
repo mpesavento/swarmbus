@@ -119,7 +119,8 @@ def test_multi_fragment_fold(fold_env):
     wire = section.index("### Wire-compat")
     assert added < changed < fixed < wire
     assert section.index("- Three added.") < section.index("- Twelve added.")
-    assert section.index("- Twelve fixed.") < section.index("- Second fixed.")
+    # same issue: ordered by filename ("12-second.md" sorts before "12.md")
+    assert section.index("- Second fixed.") < section.index("- Twelve fixed.")
     lines = section.splitlines()
     assert "2. **Topic layout** — #12: A new topic exists." in lines
     assert "4. **MCP tool contract** — #3: Tool `x` gains a param." in lines
