@@ -34,6 +34,8 @@ logger = logging.getLogger(__name__)
 RECORD_MAX_BYTES = 64 * 1024 * 1024
 EXCERPT_CHARS = 280
 RECORDER_CAPABILITY = "recorder"
+MESSAGE_QOS = 1  # inboxes and broadcast: the broker queues them while we are down
+STATE_QOS = 0  # presence and registry: heartbeats must not fill that queue
 ACTIVE_LOG = "record.jsonl"
 RECORD_SCHEMA = 1
 _DIR_MODE = 0o700
@@ -653,17 +655,33 @@ class Observer:
         self.log: RecordLog | None = None
         self.view = RecordView()
 
-    def subscriptions(self) -> list[str]:
-        """Every topic filter the observer subscribes to, all at QoS 1."""
+    def qos_subscriptions(self) -> list[tuple[str, int]]:
+        """Every (topic filter, QoS) the observer subscribes to.
+
+        Inboxes and broadcast are QoS 1, so the broker queues a message sent
+        while the observer is down. Presence and registry are QoS 0: agents'
+        heartbeats would otherwise fill the broker's offline queue, and their
+        retained records arrive again on reconnect anyway.
+        """
         topics = self.topics
         return [
-            f"{topics.agents_prefix}/{SINGLE_LEVEL_WILDCARD}/{INBOX_LEAF}",
-            f"{topics.agents_prefix}/{SINGLE_LEVEL_WILDCARD}/"
-            f"{SINGLE_LEVEL_WILDCARD}/{INBOX_LEAF}",
-            topics.broadcast,
-            *topics.presence_filters(),
-            *topics.registry_filters(),
+            (
+                f"{topics.agents_prefix}/{SINGLE_LEVEL_WILDCARD}/{INBOX_LEAF}",
+                MESSAGE_QOS,
+            ),
+            (
+                f"{topics.agents_prefix}/{SINGLE_LEVEL_WILDCARD}/"
+                f"{SINGLE_LEVEL_WILDCARD}/{INBOX_LEAF}",
+                MESSAGE_QOS,
+            ),
+            (topics.broadcast, MESSAGE_QOS),
+            *((f, STATE_QOS) for f in topics.presence_filters()),
+            *((f, STATE_QOS) for f in topics.registry_filters()),
         ]
+
+    def subscriptions(self) -> list[str]:
+        """Every topic filter the observer subscribes to (QoS in `qos_subscriptions`)."""
+        return [topic_filter for topic_filter, _ in self.qos_subscriptions()]
 
     def open(self) -> None:
         """Open the log, rebuild the view from it and re-render the markdown."""
@@ -838,8 +856,8 @@ class Observer:
                 async with client_cm as client, bus._identity_lease(
                     client, started_at
                 ):
-                    for topic_filter in self.subscriptions():
-                        await client.subscribe(topic_filter, qos=1)
+                    for topic_filter, qos in self.qos_subscriptions():
+                        await client.subscribe(topic_filter, qos=qos)
                     backoff = reconnect_initial
                     async for mqtt_msg in client.messages:
                         try:
