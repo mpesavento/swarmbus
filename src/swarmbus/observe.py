@@ -22,6 +22,7 @@ from .message import AgentMessage, _escape_control, sanitize_field
 from .registry import PresenceRecord, RegistryRecord, presence_payload
 from .runtime import AcknowledgementError, _ManualAckAdapter
 from .topics import (
+    BROADCAST_AGENT_ID,
     DEFAULT_TOPICS,
     INBOX_LEAF,
     SINGLE_LEVEL_WILDCARD,
@@ -34,6 +35,9 @@ logger = logging.getLogger(__name__)
 RECORD_MAX_BYTES = 64 * 1024 * 1024
 EXCERPT_CHARS = 280
 RECORDER_CAPABILITY = "recorder"
+MAX_WRITE_FAILURES = 5
+MESSAGE_QOS = 1  # inboxes and broadcast: the broker queues them while we are down
+STATE_QOS = 0  # presence and registry: heartbeats must not fill that queue
 ACTIVE_LOG = "record.jsonl"
 RECORD_SCHEMA = 1
 _DIR_MODE = 0o700
@@ -44,6 +48,10 @@ _NO_VALUE = "(none)"
 
 class RecordPermissionError(PermissionError):
     """The record dir or one of its files is not private to this user."""
+
+
+class RecordWriteError(OSError):
+    """Writing the record kept failing; the observer gave up."""
 
 
 def _utc_now() -> datetime:
@@ -261,11 +269,9 @@ class RecordLog:
         record_dir: str | Path,
         *,
         max_bytes: int = RECORD_MAX_BYTES,
-        clock: Callable[[], datetime] = _utc_now,
     ) -> None:
         self.record_dir = ensure_record_dir(record_dir)
         self.max_bytes = max_bytes
-        self.clock = clock
         self.active = self.record_dir / ACTIVE_LOG
         self.needs_repair = False
         if _exists(self.active):
@@ -274,9 +280,6 @@ class RecordLog:
         else:
             os.close(self._open_active())
         self.active_month = self._read_active_month()
-
-    def now(self) -> datetime:
-        return _as_utc(self.clock())
 
     # -- helpers --
 
@@ -319,7 +322,7 @@ class RecordLog:
             return mtime.strftime("%Y-%m")
 
     def _rotate(self) -> None:
-        month = self.active_month or self.now().strftime("%Y-%m")
+        month = self.active_month or _utc_now().strftime("%Y-%m")
         target = self.record_dir / f"record-{month}.jsonl"
         number = 2
         while _exists(target):
@@ -337,7 +340,7 @@ class RecordLog:
         try:
             month = _parse_time(record["recorded_at"]).strftime("%Y-%m")
         except (KeyError, TypeError, ValueError):
-            month = self.now().strftime("%Y-%m")
+            month = _utc_now().strftime("%Y-%m")
 
         if _exists(self.active):
             check_record_file(self.active)
@@ -413,10 +416,25 @@ def _encode_markdown(text: str) -> bytes:
     return text.encode("utf-8", errors="backslashreplace")
 
 
+def _topic_recipient(topics: TopicMap, topic: str) -> str | None:
+    """The agent id a message topic addresses, or None if it names none."""
+    if topic == topics.broadcast:
+        return BROADCAST_AGENT_ID
+    prefix = f"{topics.agents_prefix}/"
+    suffix = f"/{INBOX_LEAF}"
+    if topic.startswith(prefix) and topic.endswith(suffix):
+        try:
+            return agent_id_for_topic_address(topic[len(prefix) : -len(suffix)])
+        except ValueError:
+            return None
+    return None
+
+
 class RecordView:
     """In-memory state built by applying records in log order."""
 
-    def __init__(self) -> None:
+    def __init__(self, topics: TopicMap = DEFAULT_TOPICS) -> None:
+        self.topics = topics
         self.conversation_of: dict[str, tuple[str, str]] = {}
         self.seen_messages: set[tuple[str, str]] = set()
         self.presence_state: dict[str, str] = {}
@@ -444,7 +462,10 @@ class RecordView:
 
     def _apply_message(self, record: dict[str, Any]) -> list[tuple[str, str]]:
         env = record["envelope"]
+        topic = str(record["topic"])
         msg_id = str(env["id"])
+        if (topic, msg_id) in self.seen_messages:
+            return []  # a duplicated log line renders once
         from_agent = str(env["from"])
         to = str(env["to"])
         when = _parse_time(env["ts"])
@@ -452,7 +473,6 @@ class RecordView:
         origin = env.get("origin")
         in_reply_to = env.get("in_reply_to")
         body = str(env.get("body") or "")
-        topic = str(record["topic"])
 
         key = self.conversation_of.get(in_reply_to) if in_reply_to else None
         if key is None:
@@ -465,14 +485,26 @@ class RecordView:
             parts.append(
                 f"# Conversation {_span(key[1])}\n\n- origin: {_span(key[0])}\n\n"
             )
-        target = "broadcast" if to == "broadcast" else _span(to)
+
+        def target_for(value: str) -> str:
+            return BROADCAST_AGENT_ID if value == BROADCAST_AGENT_ID else _span(value)
+
+        # The topic is what the broker routed on; the envelope's `to` is the
+        # sender's claim, so a disagreement is shown, not hidden.
+        recipient = _topic_recipient(self.topics, topic)
+        heading_to = target_for(recipient) if recipient is not None else _span(topic)
+        mismatch = recipient != to
+        if mismatch:
+            heading_to += f" \u26a0 (envelope to: {target_for(to)})"
         parts.append(
             f"### {when.strftime('%Y-%m-%d %H:%M:%S')} UTC · "
-            f"{_span(from_agent)} → {target}\n"
+            f"{_span(from_agent)} → {heading_to}\n"
             f"- subject: {_span(env.get('subject'))}\n"
             f"- hops: {hops}\n"
             f"- id: {_span(msg_id)}\n"
         )
+        if mismatch:
+            parts.append(f"- topic: {_span(topic)}\n")
         if is_new and in_reply_to:
             parts.append(f"- in reply to: {_span(in_reply_to)} (not in this record)\n")
         parts.append(f"- excerpt: {excerpt(body)}\n\n")
@@ -484,7 +516,7 @@ class RecordView:
 
     # -- presence and directory --
 
-    def _day_header(self, name: str, day: str) -> str:
+    def _day_header(self, day: str) -> str:
         if day in self._days:
             return ""
         self._days.add(day)
@@ -500,7 +532,7 @@ class RecordView:
         if address:
             line += f" at {_span(address)}"
         line += f" {detail}\n"
-        return name, self._day_header(name, day) + line
+        return name, self._day_header(day) + line
 
     @staticmethod
     def _address(record: dict[str, Any]) -> str:
@@ -548,10 +580,15 @@ def append_markdown(record_dir: str | Path, name: str, text: str) -> None:
         os.close(fd)
 
 
-def render_record(record_dir: str | Path) -> None:
-    """Rewrite every markdown file from the JSONL, atomically per file."""
+def render_record(
+    record_dir: str | Path, *, topics: TopicMap = DEFAULT_TOPICS
+) -> RecordView:
+    """Rewrite every markdown file from the JSONL, atomically per file.
+
+    Returns the view built on the way, so a caller needs no second read.
+    """
     record_dir = check_record_dir(record_dir)
-    view = RecordView()
+    view = RecordView(topics)
     chunks: dict[str, list[str]] = {}
     for record in iter_records(record_dir):
         for name, text in view.apply(record):
@@ -589,6 +626,7 @@ def render_record(record_dir: str | Path) -> None:
             except FileNotFoundError:
                 pass
             raise
+    return view
 
 
 # ---------------------------------------------------------------------------
@@ -651,30 +689,40 @@ class Observer:
         self.clock = clock or _utc_now
         self.max_bytes = max_bytes
         self.log: RecordLog | None = None
-        self.view = RecordView()
+        self.view = RecordView(topics)
 
-    def subscriptions(self) -> list[str]:
-        """Every topic filter the observer subscribes to, all at QoS 1."""
+    def qos_subscriptions(self) -> list[tuple[str, int]]:
+        """Every (topic filter, QoS) the observer subscribes to.
+
+        Inboxes and broadcast are QoS 1, so the broker queues a message sent
+        while the observer is down. Presence and registry are QoS 0: agents'
+        heartbeats would otherwise fill the broker's offline queue, and their
+        retained records arrive again on reconnect anyway.
+        """
         topics = self.topics
         return [
-            f"{topics.agents_prefix}/{SINGLE_LEVEL_WILDCARD}/{INBOX_LEAF}",
-            f"{topics.agents_prefix}/{SINGLE_LEVEL_WILDCARD}/"
-            f"{SINGLE_LEVEL_WILDCARD}/{INBOX_LEAF}",
-            topics.broadcast,
-            *topics.presence_filters(),
-            *topics.registry_filters(),
+            (
+                f"{topics.agents_prefix}/{SINGLE_LEVEL_WILDCARD}/{INBOX_LEAF}",
+                MESSAGE_QOS,
+            ),
+            (
+                f"{topics.agents_prefix}/{SINGLE_LEVEL_WILDCARD}/"
+                f"{SINGLE_LEVEL_WILDCARD}/{INBOX_LEAF}",
+                MESSAGE_QOS,
+            ),
+            (topics.broadcast, MESSAGE_QOS),
+            *((f, STATE_QOS) for f in topics.presence_filters()),
+            *((f, STATE_QOS) for f in topics.registry_filters()),
         ]
+
+    def subscriptions(self) -> list[str]:
+        """Every topic filter the observer subscribes to (QoS in `qos_subscriptions`)."""
+        return [topic_filter for topic_filter, _ in self.qos_subscriptions()]
 
     def open(self) -> None:
         """Open the log, rebuild the view from it and re-render the markdown."""
-        self.log = RecordLog(
-            self.record_dir, max_bytes=self.max_bytes, clock=self.clock
-        )
-        view = RecordView()
-        for record in iter_records(self.record_dir):
-            view.apply(record)
-        self.view = view
-        render_record(self.record_dir)
+        self.log = RecordLog(self.record_dir, max_bytes=self.max_bytes)
+        self.view = render_record(self.record_dir, topics=self.topics)
 
     # -- handling --
 
@@ -803,9 +851,19 @@ class Observer:
     # -- the connection --
 
     async def run(
-        self, reconnect_initial: float = 1.0, reconnect_max: float = 60.0
+        self,
+        reconnect_initial: float = 1.0,
+        reconnect_max: float = 60.0,
+        max_write_failures: int = MAX_WRITE_FAILURES,
     ) -> None:
-        """Record until the message stream ends; reconnect on broker errors."""
+        """Record until the message stream ends; reconnect on broker errors.
+
+        A write error leaves the message unacknowledged and reconnects with a
+        growing delay, so the broker redelivers it. A record dir or file that
+        is no longer private (`RecordPermissionError`) ends the run at once.
+        After `max_write_failures` consecutive failed writes the run raises
+        `RecordWriteError`; a successful write resets that count.
+        """
         self.open()
         bus = self.bus
         topics = self.topics
@@ -819,6 +877,7 @@ class Observer:
         )
         started_at = datetime.now(timezone.utc)
         backoff = reconnect_initial
+        write_failures = 0
         while True:
             client_cm = aiomqtt.Client(
                 bus.broker,
@@ -838,26 +897,36 @@ class Observer:
                 async with client_cm as client, bus._identity_lease(
                     client, started_at
                 ):
-                    for topic_filter in self.subscriptions():
-                        await client.subscribe(topic_filter, qos=1)
-                    backoff = reconnect_initial
+                    for topic_filter, qos in self.qos_subscriptions():
+                        await client.subscribe(topic_filter, qos=qos)
+                    if write_failures == 0:
+                        backoff = reconnect_initial
                     async for mqtt_msg in client.messages:
                         try:
-                            ackable = self.handle(
-                                str(mqtt_msg.topic), mqtt_msg.payload
-                            )
+                            self.handle(str(mqtt_msg.topic), mqtt_msg.payload)
+                        except RecordPermissionError:
+                            raise  # not private any more: reconnecting won't fix it
                         except OSError as exc:
+                            write_failures += 1
+                            if write_failures >= max_write_failures:
+                                raise RecordWriteError(
+                                    f"record write failed {write_failures} times "
+                                    f"in a row; giving up: {exc}"
+                                ) from exc
                             # Unacknowledged: the broker redelivers it, and
                             # everything queued behind it, on reconnect.
                             logger.error(
-                                "record write failed on %s; reconnecting: %s",
+                                "record write failed on %s (%d of %d); "
+                                "reconnecting in %.1fs: %s",
                                 sanitize_field(mqtt_msg.topic),
+                                write_failures,
+                                max_write_failures,
+                                backoff,
                                 exc,
                             )
                             left = True
                             break
-                        if not ackable:
-                            continue
+                        write_failures = 0
                         try:
                             adapter.ack(mqtt_msg)
                         except AcknowledgementError as exc:

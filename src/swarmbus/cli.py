@@ -24,6 +24,7 @@ from .handlers.file_bridge import FileBridgeHandler
 from .handlers.direct_invoke import DEFAULT_INVOKE_TIMEOUT, DirectInvocationHandler
 from .handlers.persistent import PersistentListenerHandler
 from .maintenance import RegistryMaintenance
+from .runtime import _ManualAckUnavailable
 from .observe import RECORDER_CAPABILITY, Observer, check_record_dir, find_messages
 from .local_rpc import (
     LocalRPCDaemonMismatch,
@@ -3269,6 +3270,10 @@ def observe(
     every event to record.jsonl in --record-dir, the source of truth, and renders
     one markdown file per conversation plus one per day of presence from it.
     Give it a read-only login (see "An observer login" in docs/security.md).
+
+    It exits 2 when the record dir or a record file is not private, at
+    startup or during a run, when the installed MQTT stack cannot
+    acknowledge manually, or after 5 consecutive failed writes to the record.
     """
     try:
         password = _maintenance_password(password, password_file)
@@ -3293,6 +3298,9 @@ def observe(
         asyncio.run(observer.run())
     except KeyboardInterrupt:
         click.echo("\n[swarmbus] shutting down")
+    except _ManualAckUnavailable as exc:
+        click.echo(f"[swarmbus] cannot record: {exc}", err=True)
+        sys.exit(2)
     except (OSError, ValueError) as exc:
         click.echo(f"[swarmbus] {exc}", err=True)
         sys.exit(2)
@@ -3341,6 +3349,11 @@ def record_show(record_dir: str, message_id: str) -> None:
         click.echo(f"subject: {sanitize_field(env.get('subject'))}")
         click.echo(f"id: {sanitize_field(env.get('id'))}")
         click.echo(f"hops: {sanitize_field(env.get('hops', 0))}")
+        if env.get("reply_to"):
+            click.echo(f"reply_to: {sanitize_field(env['reply_to'])}")
+        click.echo(
+            f"content-type: {sanitize_field(env.get('content_type') or 'text/plain')}"
+        )
         if env.get("origin"):
             click.echo(f"origin: {sanitize_field(env['origin'])}")
         if env.get("in_reply_to"):

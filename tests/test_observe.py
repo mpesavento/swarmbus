@@ -605,3 +605,66 @@ def test_full_render_is_byte_identical_to_incremental(tmp_path):
     for p in d.glob("*.md"):
         assert stat.S_IMODE(p.stat().st_mode) == 0o600
     assert not list(d.glob(".*.tmp"))
+
+
+# --- the recipient comes from the topic ---------------------------------------
+
+
+def test_a_spoofed_to_heading_names_the_topic_recipient_and_the_envelope_to():
+    from swarmbus.observe import RecordView, message_record
+
+    msg = _msg("alice", "carol")
+    ((_, text),) = RecordView().apply(message_record(msg, "agents/bob/inbox", T0))
+    assert (
+        "### 2026-12-28 10:00:00 UTC · `alice` → `bob` ⚠ (envelope to: `carol`)\n"
+        "- subject: `subj`\n"
+        "- hops: 0\n"
+        f"- id: `{msg.id}`\n"
+        "- topic: `agents/bob/inbox`\n"
+        "- excerpt: `hello`\n"
+        "\n"
+    ) in text
+
+
+def test_recipient_from_the_topic_covers_broadcast_two_levels_and_a_root():
+    from swarmbus.observe import RecordView, message_record
+    from swarmbus.topics import TopicMap
+
+    def render(to, topic, view=None):
+        ((_, text),) = (view or RecordView()).apply(
+            message_record(_msg("alice", to), topic, T0)
+        )
+        return text
+
+    assert "→ `bob` ⚠ (envelope to: broadcast)" in render("broadcast", "agents/bob/inbox")
+    assert "→ broadcast ⚠ (envelope to: `carol`)" in render("carol", "agents/broadcast")
+    ok = render("flock__wren", "agents/flock/wren/inbox")
+    assert "→ `flock__wren`\n" in ok and "⚠" not in ok
+    assert "→ `flock__wren` ⚠ (envelope to: `carol`)" in render(
+        "carol", "agents/flock/wren/inbox"
+    )
+    rooted = TopicMap(root="fleet")
+    ok = render("bob", "fleet/agents/bob/inbox", RecordView(topics=rooted))
+    assert "⚠" not in ok
+    assert "→ `bob` ⚠ (envelope to: `carol`)" in render(
+        "carol", "fleet/agents/bob/inbox", RecordView(topics=rooted)
+    )
+
+
+def test_a_duplicate_log_line_renders_once(tmp_path):
+    from swarmbus.observe import RecordLog, RecordView, message_record, render_record
+
+    msg = _msg("alice", "bob")
+    rec = message_record(msg, "agents/bob/inbox", T0)
+    view = RecordView()
+    assert view.apply(rec)
+    assert view.apply(rec) == []
+
+    d = _record_dir(tmp_path)
+    log = RecordLog(d)
+    log.append(rec)
+    log.append(rec)
+    render_record(d)
+    [path] = d.glob("conversation-*.md")
+    lines = path.read_text().splitlines()
+    assert sum(1 for line in lines if line.startswith("### ")) == 1
