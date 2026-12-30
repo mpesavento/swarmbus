@@ -234,13 +234,18 @@ def test_security_doc_carries_the_observer_acl_lines():
     assert "swarmbus observe" in text[text.index("### Giving each swarmbus surface"):]
 
 
-def test_changelog_unreleased_has_the_entry_and_one_wire_compat_section():
+def test_changelog_observe_entry_has_one_home_with_one_wire_compat_section():
     changelog = (ROOT / "CHANGELOG.md").read_text()
-    start = changelog.index("## [Unreleased]")
-    end = changelog.index("## [0.3.0]")
-    assert start < end
-    section = changelog[start:end]
+    assert "## [Unreleased]" not in changelog
 
-    assert "swarmbus observe" in section
-    assert "swarmbus record show" in section
-    assert len(re.findall(r"^### Wire-compat$", section, re.M)) == 1
+    candidates = [
+        p.read_text()
+        for p in sorted((ROOT / "changelog.d").glob("*.md"))
+        if p.name != "README.md"
+    ]
+    candidates += changelog.split("\n## [")
+    hits = [c for c in candidates if "swarmbus observe" in c]
+
+    assert len(hits) == 1
+    assert "swarmbus record show" in hits[0]
+    assert len(re.findall(r"^### Wire-compat$", hits[0], re.M)) == 1
